@@ -1,6 +1,6 @@
 [package]
 name = "physics3d"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.21.3"
 entry = "src"
 description = "Pure-Lin deterministic 3D rigid-body physics engine: dynamic SAH BVH broadphase, GJK+EPA convex narrowphase, 4-point manifold clipping, no-GC SoA sequential impulse solver, island sleeping, and spatial queries."

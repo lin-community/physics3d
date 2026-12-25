@@ -303,6 +303,45 @@ pub struct Body3d {
 	bvhNode: I32 = -1
 }
 
+def Body3d {
+	/// Returns a default dynamic unit-box body at the origin for cross-module callers.
+	pub fun Default() -> Body3d {
+		Body3d{}
+	}
+
+	/// Creates a body of the given type, collider, world position, and mass.
+	/// For non-dynamic bodies (`Static` / `Kinematic`), `mass` is normalized to `0.0` by `World3d.AddBody`.
+	pub fun New(bodyType: BodyType3d, collider: Collider3d, position: vecmath.Vec3, mass: F64) -> Body3d {
+		Body3d{
+			bodyType: bodyType
+			collider: collider
+			position: position
+			mass: mass
+		}
+	}
+
+	/// Convenience constructor for a dynamic rigid body.
+	pub fun Dynamic(collider: Collider3d, position: vecmath.Vec3, mass: F64) -> Body3d {
+		Body3d{
+			bodyType: .Dynamic
+			collider: collider
+			position: position
+			mass: mass
+		}
+	}
+
+	/// Convenience constructor for a static rigid body.
+	pub fun Static(collider: Collider3d, position: vecmath.Vec3) -> Body3d {
+		Body3d{
+			bodyType: .Static
+			collider: collider
+			position: position
+			mass: 0.0
+			invMass: 0.0
+		}
+	}
+}
+
 /// Single contact point within a `ContactManifold3d`.
 pub struct ContactPoint3d {
 	pub worldPointA: vecmath.Vec3

@@ -463,3 +463,26 @@ fun TestBodyLifecycleAndHandles(t: ^testing.Test) {
 	t.Assert(w.GetBody(id1) == .None)
 	t.Assert(w.GetBody(id2) != .None)
 }
+
+@Test
+fun TestBody3dPublicConstructors(t: ^testing.Test) {
+	var w = MustWorld(Physics3dOptions.Default())
+
+	let bDef = Body3d.Default()
+	let bNew = Body3d.New(.Kinematic, .Capsule{ halfHeight: 0.5; radius: 0.25 }, vecmath.Vec3.New(1.0, 2.0, 3.0), 5.0)
+	let bDyn = Body3d.Dynamic(.Sphere{ radius: 0.5 }, vecmath.Vec3.New(0.0, 4.0, 0.0), 2.5)
+	let bStat = Body3d.Static(.Box{ halfExtents: vecmath.Vec3.New(5.0, 0.5, 5.0) }, vecmath.Vec3.New(0.0, -0.5, 0.0))
+
+	let id0 = MustAdd(var w, bDef)
+	let id1 = MustAdd(var w, bNew)
+	let id2 = MustAdd(var w, bDyn)
+	let id3 = MustAdd(var w, bStat)
+	t.Equal(w.BodyCount(), 4)
+	t.Assert(MustGet(w, id0).bodyType == .Dynamic)
+	t.Assert(MustGet(w, id1).bodyType == .Kinematic)
+	t.Equal(MustGet(w, id1).invMass, 0.0)
+	t.Assert(MustGet(w, id2).position.ApproxEq(vecmath.Vec3.New(0.0, 4.0, 0.0)))
+	t.Equal(MustGet(w, id2).mass, 2.5)
+	t.Assert(MustGet(w, id3).bodyType == .Static)
+	t.Equal(MustGet(w, id3).invMass, 0.0)
+}

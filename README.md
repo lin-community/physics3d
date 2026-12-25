@@ -18,7 +18,7 @@ Add `physics3d` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/physics3d" = ">=0.1.0"
+"lin-community/physics3d" = ">=0.1.1"
 ```
 
 ## Quick Start
@@ -31,18 +31,16 @@ fun Example() -> Unit ! physics3d.Physics3dError {
 	var opts = physics3d.Physics3dOptions.Default()
 	var world = try physics3d.World3d.New(opts)
 
-	_ = try world.AddBody(physics3d.Body3d{
-		bodyType: .Static
-		collider: .Box{ halfExtents: vecmath.Vec3.New(10.0, 0.5, 10.0) }
-		position: vecmath.Vec3.New(0.0, -0.5, 0.0)
-	})
+	_ = try world.AddBody(physics3d.Body3d.Static(
+		.Box{ halfExtents: vecmath.Vec3.New(10.0, 0.5, 10.0) },
+		vecmath.Vec3.New(0.0, -0.5, 0.0)
+	))
 
-	let boxId = try world.AddBody(physics3d.Body3d{
-		bodyType: .Dynamic
-		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
-		position: vecmath.Vec3.New(0.0, 3.0, 0.0)
-		mass: 1.0
-	})
+	let boxId = try world.AddBody(physics3d.Body3d.Dynamic(
+		.Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) },
+		vecmath.Vec3.New(0.0, 3.0, 0.0),
+		1.0
+	))
 
 	var step = 0
 	for step < 60 {
