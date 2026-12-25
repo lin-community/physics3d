@@ -1,0 +1,162 @@
+//! World-space convex support mapping and oriented face queries.
+
+import core.math
+import vecmath
+
+struct SupportVertex {
+	point: vecmath.Vec3
+	ptA: vecmath.Vec3
+	ptB: vecmath.Vec3
+}
+
+/// Returns the world-space support point of `collider` placed at `(pos, rot)` in direction `dir`.
+@NoGC
+fun SupportWorld(
+	collider: Collider3d,
+	pos: vecmath.Vec3,
+	rotMat: vecmath.Mat3,
+	rotMatT: vecmath.Mat3,
+	dir: vecmath.Vec3
+) -> vecmath.Vec3 {
+	let localDir = rotMatT.MulVec3(dir)
+	let localSup = collider.Support(localDir)
+	rotMat.MulVec3(localSup).Add(pos)
+}
+
+/// Returns the Minkowski difference support vertex `A(dir) - B(-dir)`.
+@NoGC
+fun SupportMinkowski(
+	colA: Collider3d,
+	posA: vecmath.Vec3,
+	rotA: vecmath.Mat3,
+	rotAT: vecmath.Mat3,
+	colB: Collider3d,
+	posB: vecmath.Vec3,
+	rotB: vecmath.Mat3,
+	rotBT: vecmath.Mat3,
+	dir: vecmath.Vec3
+) -> SupportVertex {
+	let ptA = SupportWorld(colA, posA, rotA, rotAT, dir)
+	let ptB = SupportWorld(colB, posB, rotB, rotBT, -dir)
+	SupportVertex{ point: ptA.Sub(ptB); ptA: ptA; ptB: ptB }
+}
+
+/// Expanded support mapping for sphere sweeping (`collider + Sphere(extraRadius)`).
+@NoGC
+fun SupportWorldExpanded(
+	collider: Collider3d,
+	pos: vecmath.Vec3,
+	rotMat: vecmath.Mat3,
+	rotMatT: vecmath.Mat3,
+	extraRadius: F64,
+	dir: vecmath.Vec3
+) -> vecmath.Vec3 {
+	let base = SupportWorld(collider, pos, rotMat, rotMatT, dir)
+	if extraRadius > 0.0 {
+		let d = SafeNormalizeOr(dir, vecmath.Vec3.UnitX())
+		return base.Add(d.Scale(extraRadius))
+	}
+	base
+}
+
+/// World-space box face description used by Sutherland-Hodgman 4-point manifold clipping.
+struct BoxFace {
+	normal: vecmath.Vec3
+	center: vecmath.Vec3
+	uAxis: vecmath.Vec3
+	vAxis: vecmath.Vec3
+	uHalf: F64
+	vHalf: F64
+	axisId: I32
+	sign: I32
+	verts: Array[vecmath.Vec3, 4]
+}
+
+/// Returns the box face whose outward normal maximizes `dot(faceNormal, worldDir)`.
+@NoGC
+fun GetBoxFace(he: vecmath.Vec3, pos: vecmath.Vec3, rotMat: vecmath.Mat3, worldDir: vecmath.Vec3) -> BoxFace {
+	let c0 = rotMat.Col(0)
+	let c1 = rotMat.Col(1)
+	let c2 = rotMat.Col(2)
+
+	let d0 = c0.Dot(worldDir)
+	let d1 = c1.Dot(worldDir)
+	let d2 = c2.Dot(worldDir)
+
+	let a0 = math.Abs(d0)
+	let a1 = math.Abs(d1)
+	let a2 = math.Abs(d2)
+
+	var n = c0
+	var u = c1
+	var v = c2
+	var nHalf = he.x
+	var uHalf = he.y
+	var vHalf = he.z
+	var axisId: I32 = 0
+	var sign: I32 = 1
+
+	if a0 >= a1 && a0 >= a2 {
+		axisId = 0
+		if d0 >= 0.0 {
+			sign = 1
+			n = c0
+		} else {
+			sign = -1
+			n = -c0
+		}
+		u = c1
+		v = c2
+		nHalf = he.x
+		uHalf = he.y
+		vHalf = he.z
+	} else if a1 >= a2 {
+		axisId = 1
+		if d1 >= 0.0 {
+			sign = 1
+			n = c1
+		} else {
+			sign = -1
+			n = -c1
+		}
+		u = c2
+		v = c0
+		nHalf = he.y
+		uHalf = he.z
+		vHalf = he.x
+	} else {
+		axisId = 2
+		if d2 >= 0.0 {
+			sign = 1
+			n = c2
+		} else {
+			sign = -1
+			n = -c2
+		}
+		u = c0
+		v = c1
+		nHalf = he.z
+		uHalf = he.x
+		vHalf = he.y
+	}
+
+	let center = pos.Add(n.Scale(nHalf))
+	let du = u.Scale(uHalf)
+	let dv = v.Scale(vHalf)
+	let v0 = center.Sub(du).Sub(dv)
+	let v1 = center.Add(du).Sub(dv)
+	let v2 = center.Add(du).Add(dv)
+	let v3 = center.Sub(du).Add(dv)
+
+	BoxFace{
+		normal: n
+		center: center
+		uAxis: u
+		vAxis: v
+		uHalf: uHalf
+		vHalf: vHalf
+		axisId: axisId
+		sign: sign
+		verts: [v0, v1, v2, v3]
+	}
+}

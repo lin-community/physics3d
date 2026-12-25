@@ -1,0 +1,211 @@
+//! Union-Find simulation islands for sleeping and cascading wake propagation.
+
+import vecmath
+
+@NoGC
+fun UfFind(parent: List[I32], start: I32) -> I32 {
+	var r = start
+	for parent[r as I64] != r {
+		r = parent[r as I64]
+	}
+	var cur = start
+	for parent[cur as I64] != r {
+		let next = parent[cur as I64]
+		parent[cur as I64] = r
+		cur = next
+	}
+	r
+}
+
+@NoGC
+fun UfUnion(var parent: List[I32], var rank: List[I32], a: I32, b: I32) {
+	let ra = UfFind(parent, a)
+	let rb = UfFind(parent, b)
+	if ra == rb {
+		return
+	}
+	if rank[ra as I64] < rank[rb as I64] {
+		parent[ra as I64] = rb
+	} else if rank[ra as I64] > rank[rb as I64] {
+		parent[rb as I64] = ra
+	} else {
+		parent[rb as I64] = ra
+		rank[ra as I64] = rank[ra as I64] + 1
+	}
+}
+
+@NoGC
+fun IsDynamicBody(b: Body3d) -> Bool {
+	match b.bodyType {
+		.Dynamic => true
+		_ => false
+	}
+}
+
+/// Builds contact islands over dynamic bodies (static/kinematic never merge islands),
+/// and wakes any sleeping island touching an awake body (dynamic or kinematic).
+fun PropagateIslandWake(
+	var bodies: List[Body3d],
+	manifolds: List[ContactManifold3d],
+	var parent: List[I32],
+	var rank: List[I32],
+	var islandAwake: List[Bool]
+) {
+	let n = bodies.Len()
+	parent.Clear()
+	rank.Clear()
+	islandAwake.Clear()
+	var i: I64 = 0
+	for i < n {
+		parent.Push(i as I32)
+		rank.Push(0)
+		islandAwake.Push(false)
+		i += 1
+	}
+
+	var mi: I64 = 0
+	for mi < manifolds.Len() {
+		let m = manifolds[mi]
+		if m.pointCount <= 0 {
+			mi += 1
+			continue
+		}
+		let ia = m.bodyA.index
+		let ib = m.bodyB.index
+		let aDyn = IsDynamicBody(bodies[ia as I64])
+		let bDyn = IsDynamicBody(bodies[ib as I64])
+		if aDyn && bDyn {
+			UfUnion(var parent, var rank, ia, ib)
+		}
+		mi += 1
+	}
+
+	// Mark islands that contain an awake dynamic body or touch an awake moving kinematic body
+	i = 0
+	for i < n {
+		let b = bodies[i]
+		if b.alive && IsDynamicBody(b) && !b.sleeping {
+			let r = UfFind(parent, i as I32)
+			islandAwake[r as I64] = true
+		}
+		i += 1
+	}
+	mi = 0
+	for mi < manifolds.Len() {
+		let m = manifolds[mi]
+		if m.pointCount <= 0 {
+			mi += 1
+			continue
+		}
+		let ia = m.bodyA.index
+		let ib = m.bodyB.index
+		let bA = bodies[ia as I64]
+		let bB = bodies[ib as I64]
+		let aDyn = IsDynamicBody(bA)
+		let bDyn = IsDynamicBody(bB)
+		if aDyn && !bDyn {
+			let isKin = match bB.bodyType {
+				.Kinematic => true
+				_ => false
+			}
+			if isKin && (bB.linearVelocity.LenSq() > 1e-12 || bB.angularVelocity.LenSq() > 1e-12) {
+				let r = UfFind(parent, ia)
+				islandAwake[r as I64] = true
+			}
+		} else if bDyn && !aDyn {
+			let isKin = match bA.bodyType {
+				.Kinematic => true
+				_ => false
+			}
+			if isKin && (bA.linearVelocity.LenSq() > 1e-12 || bA.angularVelocity.LenSq() > 1e-12) {
+				let r = UfFind(parent, ib)
+				islandAwake[r as I64] = true
+			}
+		}
+		mi += 1
+	}
+
+	// Wake every dynamic body whose island is marked awake
+	i = 0
+	for i < n {
+		var b = bodies[i]
+		if b.alive && IsDynamicBody(b) && b.sleeping {
+			let r = UfFind(parent, i as I32)
+			if islandAwake[r as I64] {
+				b.sleeping = false
+				b.sleepTimer = 0.0
+				bodies[i] = b
+			}
+		}
+		i += 1
+	}
+}
+
+/// Updates sleep timers and puts whole quiet dynamic islands to sleep.
+fun UpdateIslandsSleep(
+	var bodies: List[Body3d],
+	parent: List[I32],
+	options: Physics3dOptions,
+	dt: F64,
+	var islandCanSleep: List[Bool],
+	var islandMinTimer: List[F64]
+) {
+	if !options.enableSleeping {
+		return
+	}
+	let n = bodies.Len()
+	let linSqThresh = options.sleepLinearThreshold * options.sleepLinearThreshold
+	let angSqThresh = options.sleepAngularThreshold * options.sleepAngularThreshold
+
+	islandCanSleep.Clear()
+	islandMinTimer.Clear()
+	var i: I64 = 0
+	for i < n {
+		islandCanSleep.Push(true)
+		islandMinTimer.Push(1e30)
+		i += 1
+	}
+
+	i = 0
+	for i < n {
+		var b = bodies[i]
+		if !b.alive || !IsDynamicBody(b) {
+			i += 1
+			continue
+		}
+		let r = UfFind(parent, i as I32) as I64
+		if b.linearVelocity.LenSq() <= linSqThresh && b.angularVelocity.LenSq() <= angSqThresh {
+			if !b.sleeping {
+				b.sleepTimer = b.sleepTimer + dt
+				bodies[i] = b
+			}
+			if b.sleepTimer < islandMinTimer[r] {
+				islandMinTimer[r] = b.sleepTimer
+			}
+		} else {
+			b.sleepTimer = 0.0
+			bodies[i] = b
+			islandCanSleep[r] = false
+		}
+		i += 1
+	}
+
+	i = 0
+	for i < n {
+		var b = bodies[i]
+		if !b.alive || !IsDynamicBody(b) || b.sleeping {
+			i += 1
+			continue
+		}
+		let r = UfFind(parent, i as I32) as I64
+		if islandCanSleep[r] && islandMinTimer[r] >= options.sleepTimeThreshold {
+			b.sleeping = true
+			b.linearVelocity = vecmath.Vec3.Zero()
+			b.angularVelocity = vecmath.Vec3.Zero()
+			b.force = vecmath.Vec3.Zero()
+			b.torque = vecmath.Vec3.Zero()
+			bodies[i] = b
+		}
+		i += 1
+	}
+}

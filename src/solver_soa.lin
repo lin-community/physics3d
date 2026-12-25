@@ -1,0 +1,559 @@
+//! `@NoGC` SoA + `fixed` pointer Sequential Impulse contact & Coulomb friction solver.
+
+import core.math
+import vecmath
+
+const P3D_RESTITUTION_THRESHOLD: F64 = 1.0
+
+/// Reusable Structure-of-Arrays (SoA) workspace eliminating steady-state allocations.
+struct SolverWorkspace {
+	// Body SoA buffers (indexed by body slot)
+	bPx: List[F64]
+	bPy: List[F64]
+	bPz: List[F64]
+	bVx: List[F64]
+	bVy: List[F64]
+	bVz: List[F64]
+	bWx: List[F64]
+	bWy: List[F64]
+	bWz: List[F64]
+	bInvMass: List[F64]
+	bInvI: List[F64]
+
+	// Contact constraint SoA buffers (1 entry per contact point)
+	cBodyA: List[I32]
+	cBodyB: List[I32]
+	cManifoldIdx: List[I32]
+	cPointIdx: List[I32]
+	cNx: List[F64]
+	cNy: List[F64]
+	cNz: List[F64]
+	cT1x: List[F64]
+	cT1y: List[F64]
+	cT1z: List[F64]
+	cT2x: List[F64]
+	cT2y: List[F64]
+	cT2z: List[F64]
+	cRAx: List[F64]
+	cRAy: List[F64]
+	cRAz: List[F64]
+	cRBx: List[F64]
+	cRBy: List[F64]
+	cRBz: List[F64]
+	cEffN: List[F64]
+	cEffT1: List[F64]
+	cEffT2: List[F64]
+	cBias: List[F64]
+	cMu: List[F64]
+	cPen: List[F64]
+	cImpN: List[F64]
+	cImpT1: List[F64]
+	cImpT2: List[F64]
+
+	// Position-solver delta displacement buffers (indexed by body slot)
+	bDPx: List[F64]
+	bDPy: List[F64]
+	bDPz: List[F64]
+	bDAx: List[F64]
+	bDAy: List[F64]
+	bDAz: List[F64]
+}
+
+def SolverWorkspace {
+	fun New() -> SolverWorkspace {
+		SolverWorkspace{
+			bPx: []
+			bPy: []
+			bPz: []
+			bVx: []
+			bVy: []
+			bVz: []
+			bWx: []
+			bWy: []
+			bWz: []
+			bInvMass: []
+			bInvI: []
+			cBodyA: []
+			cBodyB: []
+			cManifoldIdx: []
+			cPointIdx: []
+			cNx: []
+			cNy: []
+			cNz: []
+			cT1x: []
+			cT1y: []
+			cT1z: []
+			cT2x: []
+			cT2y: []
+			cT2z: []
+			cRAx: []
+			cRAy: []
+			cRAz: []
+			cRBx: []
+			cRBy: []
+			cRBz: []
+			cEffN: []
+			cEffT1: []
+			cEffT2: []
+			cBias: []
+			cMu: []
+			cPen: []
+			cImpN: []
+			cImpT1: []
+			cImpT2: []
+			bDPx: []
+			bDPy: []
+			bDPz: []
+			bDAx: []
+			bDAy: []
+			bDAz: []
+		}
+	}
+
+	fun ClearContacts(var self) {
+		self.cBodyA.Clear()
+		self.cBodyB.Clear()
+		self.cManifoldIdx.Clear()
+		self.cPointIdx.Clear()
+		self.cNx.Clear()
+		self.cNy.Clear()
+		self.cNz.Clear()
+		self.cT1x.Clear()
+		self.cT1y.Clear()
+		self.cT1z.Clear()
+		self.cT2x.Clear()
+		self.cT2y.Clear()
+		self.cT2z.Clear()
+		self.cRAx.Clear()
+		self.cRAy.Clear()
+		self.cRAz.Clear()
+		self.cRBx.Clear()
+		self.cRBy.Clear()
+		self.cRBz.Clear()
+		self.cEffN.Clear()
+		self.cEffT1.Clear()
+		self.cEffT2.Clear()
+		self.cBias.Clear()
+		self.cMu.Clear()
+		self.cPen.Clear()
+		self.cImpN.Clear()
+		self.cImpT1.Clear()
+		self.cImpT2.Clear()
+	}
+
+	fun PackBodies(var self, bodies: List[Body3d]) {
+		let n = bodies.Len()
+		self.bPx.Clear()
+		self.bPy.Clear()
+		self.bPz.Clear()
+		self.bVx.Clear()
+		self.bVy.Clear()
+		self.bVz.Clear()
+		self.bWx.Clear()
+		self.bWy.Clear()
+		self.bWz.Clear()
+		self.bInvMass.Clear()
+		self.bInvI.Clear()
+		self.bDPx.Clear()
+		self.bDPy.Clear()
+		self.bDPz.Clear()
+		self.bDAx.Clear()
+		self.bDAy.Clear()
+		self.bDAz.Clear()
+		var i: I64 = 0
+		for i < n {
+			let b = bodies[i]
+			let isDyn = IsDynamicBody(b) && b.alive && !b.sleeping
+			self.bPx.Push(b.position.x)
+			self.bPy.Push(b.position.y)
+			self.bPz.Push(b.position.z)
+			self.bVx.Push(b.linearVelocity.x)
+			self.bVy.Push(b.linearVelocity.y)
+			self.bVz.Push(b.linearVelocity.z)
+			self.bWx.Push(b.angularVelocity.x)
+			self.bWy.Push(b.angularVelocity.y)
+			self.bWz.Push(b.angularVelocity.z)
+			self.bInvMass.Push(if isDyn { b.invMass } else { 0.0 })
+			self.bDPx.Push(0.0)
+			self.bDPy.Push(0.0)
+			self.bDPz.Push(0.0)
+			self.bDAx.Push(0.0)
+			self.bDAy.Push(0.0)
+			self.bDAz.Push(0.0)
+			let ii = if isDyn {
+				b.worldInvInertia
+			} else {
+				vecmath.Mat3.Zero()
+			}
+			var k: I64 = 0
+			for k < 9 {
+				self.bInvI.Push(ii.m[k])
+				k += 1
+			}
+			i += 1
+		}
+	}
+
+	fun PackContacts(var self, bodies: List[Body3d], manifolds: List[ContactManifold3d], enableWarmStarting: Bool) {
+		self.ClearContacts()
+		var mi: I64 = 0
+		for mi < manifolds.Len() {
+			let m = manifolds[mi]
+			let ia = m.bodyA.index
+			let ib = m.bodyB.index
+			let invMA = self.bInvMass[ia as I64]
+			let invMB = self.bInvMass[ib as I64]
+			if invMA + invMB <= 0.0 {
+				mi += 1
+				continue
+			}
+			let bA = bodies[ia as I64]
+			let bB = bodies[ib as I64]
+			let invIA = if invMA > 0.0 {
+				bA.worldInvInertia
+			} else {
+				vecmath.Mat3.Zero()
+			}
+			let invIB = if invMB > 0.0 {
+				bB.worldInvInertia
+			} else {
+				vecmath.Mat3.Zero()
+			}
+			let n = SafeNormalizeOr(m.normal, vecmath.Vec3.UnitY())
+			let basis = BuildTangentBasis(n)
+			let t1 = basis.0
+			let t2 = basis.1
+
+			var pi: I32 = 0
+			for pi < m.pointCount {
+				let cp = m.points[pi as I64]
+				let rA = cp.worldPointA.Sub(bA.position)
+				let rB = cp.worldPointB.Sub(bB.position)
+
+				let effN = ComputeEffMass(invMA, invMB, invIA, invIB, rA, rB, n)
+				let effT1 = ComputeEffMass(invMA, invMB, invIA, invIB, rA, rB, t1)
+				let effT2 = ComputeEffMass(invMA, invMB, invIA, invIB, rA, rB, t2)
+
+				let vA = bA.linearVelocity.Add(bA.angularVelocity.Cross(rA))
+				let vB = bB.linearVelocity.Add(bB.angularVelocity.Cross(rB))
+				let vn = vB.Sub(vA).Dot(n)
+				let bias = if vn < -P3D_RESTITUTION_THRESHOLD {
+					-m.restitution * vn
+				} else {
+					0.0
+				}
+
+				self.cBodyA.Push(ia)
+				self.cBodyB.Push(ib)
+				self.cManifoldIdx.Push(mi as I32)
+				self.cPointIdx.Push(pi)
+				self.cNx.Push(n.x)
+				self.cNy.Push(n.y)
+				self.cNz.Push(n.z)
+				self.cT1x.Push(t1.x)
+				self.cT1y.Push(t1.y)
+				self.cT1z.Push(t1.z)
+				self.cT2x.Push(t2.x)
+				self.cT2y.Push(t2.y)
+				self.cT2z.Push(t2.z)
+				self.cRAx.Push(rA.x)
+				self.cRAy.Push(rA.y)
+				self.cRAz.Push(rA.z)
+				self.cRBx.Push(rB.x)
+				self.cRBy.Push(rB.y)
+				self.cRBz.Push(rB.z)
+				self.cEffN.Push(effN)
+				self.cEffT1.Push(effT1)
+				self.cEffT2.Push(effT2)
+				self.cBias.Push(bias)
+				self.cMu.Push(m.friction)
+				self.cPen.Push(cp.penetration)
+				self.cImpN.Push(if enableWarmStarting {
+					cp.normalImpulse
+				} else {
+					0.0
+				})
+				self.cImpT1.Push(if enableWarmStarting {
+					cp.tangentImpulse1
+				} else {
+					0.0
+				})
+				self.cImpT2.Push(if enableWarmStarting {
+					cp.tangentImpulse2
+				} else {
+					0.0
+				})
+				pi += 1
+			}
+			mi += 1
+		}
+	}
+
+	/// `@NoGC` Sequential Impulse velocity solver using `fixed` raw pointers.
+	@NoGC
+	fun SolveVelocitySoa(var self, velocityIterations: I64, enableWarmStarting: Bool) {
+		let cCount = self.cBodyA.Len()
+		if cCount <= 0 || velocityIterations <= 0 {
+			return
+		}
+		let bCount = self.bInvMass.Len()
+		if bCount <= 0 {
+			return
+		}
+
+		fixed (self.bVx, self.bVy, self.bVz, self.bWx, self.bWy, self.bWz, self.bInvMass, self.bInvI, self.cBodyA, self.cBodyB, self.cNx, self.cNy, self.cNz, self.cT1x, self.cT1y, self.cT1z, self.cT2x, self.cT2y, self.cT2z, self.cRAx, self.cRAy, self.cRAz, self.cRBx, self.cRBy, self.cRBz, self.cEffN, self.cEffT1, self.cEffT2, self.cBias, self.cMu, self.cImpN, self.cImpT1, self.cImpT2) {
+			// SAFETY: All SoA buffers are pinned by `fixed`; contact indices satisfy 0 <= ci < cCount
+			// and body indices satisfy 0 <= ia, ib < bCount (validated during PackBodies/PackContacts).
+			unsafe {
+				let pVx = self.bVx.AsPtr()
+				let pVy = self.bVy.AsPtr()
+				let pVz = self.bVz.AsPtr()
+				let pWx = self.bWx.AsPtr()
+				let pWy = self.bWy.AsPtr()
+				let pWz = self.bWz.AsPtr()
+				let pInvM = self.bInvMass.AsPtr()
+				let pInvI = self.bInvI.AsPtr()
+
+				let pA = self.cBodyA.AsPtr()
+				let pB = self.cBodyB.AsPtr()
+				let pNx = self.cNx.AsPtr()
+				let pNy = self.cNy.AsPtr()
+				let pNz = self.cNz.AsPtr()
+				let pT1x = self.cT1x.AsPtr()
+				let pT1y = self.cT1y.AsPtr()
+				let pT1z = self.cT1z.AsPtr()
+				let pT2x = self.cT2x.AsPtr()
+				let pT2y = self.cT2y.AsPtr()
+				let pT2z = self.cT2z.AsPtr()
+				let pRAx = self.cRAx.AsPtr()
+				let pRAy = self.cRAy.AsPtr()
+				let pRAz = self.cRAz.AsPtr()
+				let pRBx = self.cRBx.AsPtr()
+				let pRBy = self.cRBy.AsPtr()
+				let pRBz = self.cRBz.AsPtr()
+				let pEffN = self.cEffN.AsPtr()
+				let pEffT1 = self.cEffT1.AsPtr()
+				let pEffT2 = self.cEffT2.AsPtr()
+				let pBias = self.cBias.AsPtr()
+				let pMu = self.cMu.AsPtr()
+				let pImpN = self.cImpN.AsPtr()
+				let pImpT1 = self.cImpT1.AsPtr()
+				let pImpT2 = self.cImpT2.AsPtr()
+
+				// Warm-start accumulated impulses from previous frame
+				if enableWarmStarting {
+					var ci: I64 = 0
+					for ci < cCount {
+						let ia = *(pA + ci) as I64
+						let ib = *(pB + ci) as I64
+						let jn = *(pImpN + ci)
+						let jt1 = *(pImpT1 + ci)
+						let jt2 = *(pImpT2 + ci)
+						if jn != 0.0 || jt1 != 0.0 || jt2 != 0.0 {
+							let ix = *(pNx + ci) * jn + *(pT1x + ci) * jt1 + *(pT2x + ci) * jt2
+							let iy = *(pNy + ci) * jn + *(pT1y + ci) * jt1 + *(pT2y + ci) * jt2
+							let iz = *(pNz + ci) * jn + *(pT1z + ci) * jt1 + *(pT2z + ci) * jt2
+							ApplyImpulsePtr(
+								pVx,
+								pVy,
+								pVz,
+								pWx,
+								pWy,
+								pWz,
+								pInvM,
+								pInvI,
+								ia,
+								-ix,
+								-iy,
+								-iz,
+								*(pRAx + ci),
+								*(pRAy + ci),
+								*(pRAz + ci)
+							)
+							ApplyImpulsePtr(
+								pVx,
+								pVy,
+								pVz,
+								pWx,
+								pWy,
+								pWz,
+								pInvM,
+								pInvI,
+								ib,
+								ix,
+								iy,
+								iz,
+								*(pRBx + ci),
+								*(pRBy + ci),
+								*(pRBz + ci)
+							)
+						}
+						ci += 1
+					}
+				}
+
+				// Sequential impulse iterations
+				var iter: I64 = 0
+				for iter < velocityIterations {
+					var ci: I64 = 0
+					for ci < cCount {
+						let ia = *(pA + ci) as I64
+						let ib = *(pB + ci) as I64
+						let nx = *(pNx + ci)
+						let ny = *(pNy + ci)
+						let nz = *(pNz + ci)
+						let rAx = *(pRAx + ci)
+						let rAy = *(pRAy + ci)
+						let rAz = *(pRAz + ci)
+						let rBx = *(pRBx + ci)
+						let rBy = *(pRBy + ci)
+						let rBz = *(pRBz + ci)
+
+						// Normal impulse
+						let dvx = *(pVx + ib) + *(pWy + ib) * rBz - *(pWz + ib) * rBy - (*(pVx + ia) + *(pWy + ia) * rAz - *(pWz + ia) * rAy)
+						let dvy = *(pVy + ib) + *(pWz + ib) * rBx - *(pWx + ib) * rBz - (*(pVy + ia) + *(pWz + ia) * rAx - *(pWx + ia) * rAz)
+						let dvz = *(pVz + ib) + *(pWx + ib) * rBy - *(pWy + ib) * rBx - (*(pVz + ia) + *(pWx + ia) * rAy - *(pWy + ia) * rAx)
+
+						let vn = dvx * nx + dvy * ny + dvz * nz
+						let dN = -(vn - *(pBias + ci)) * *(pEffN + ci)
+						let oldN = *(pImpN + ci)
+						var newN = oldN + dN
+						if newN < 0.0 {
+							newN = 0.0
+						}
+						let applyN = newN - oldN
+						*(pImpN + ci) = newN
+						if applyN != 0.0 {
+							let ix = nx * applyN
+							let iy = ny * applyN
+							let iz = nz * applyN
+							ApplyImpulsePtr(
+								pVx,
+								pVy,
+								pVz,
+								pWx,
+								pWy,
+								pWz,
+								pInvM,
+								pInvI,
+								ia,
+								-ix,
+								-iy,
+								-iz,
+								rAx,
+								rAy,
+								rAz
+							)
+							ApplyImpulsePtr(pVx, pVy, pVz, pWx, pWy, pWz, pInvM, pInvI, ib, ix, iy, iz, rBx, rBy, rBz)
+						}
+
+						// Isotropic Coulomb friction impulse on tangent plane (t1, t2)
+						let t1x = *(pT1x + ci)
+						let t1y = *(pT1y + ci)
+						let t1z = *(pT1z + ci)
+						let t2x = *(pT2x + ci)
+						let t2y = *(pT2y + ci)
+						let t2z = *(pT2z + ci)
+
+						let fdvx = *(pVx + ib) + *(pWy + ib) * rBz - *(pWz + ib) * rBy - (*(pVx + ia) + *(pWy + ia) * rAz - *(pWz + ia) * rAy)
+						let fdvy = *(pVy + ib) + *(pWz + ib) * rBx - *(pWx + ib) * rBz - (*(pVy + ia) + *(pWz + ia) * rAx - *(pWx + ia) * rAz)
+						let fdvz = *(pVz + ib) + *(pWx + ib) * rBy - *(pWy + ib) * rBx - (*(pVz + ia) + *(pWx + ia) * rAy - *(pWy + ia) * rAx)
+
+						let vt1 = fdvx * t1x + fdvy * t1y + fdvz * t1z
+						let vt2 = fdvx * t2x + fdvy * t2y + fdvz * t2z
+						let oldT1 = *(pImpT1 + ci)
+						let oldT2 = *(pImpT2 + ci)
+						var newT1 = oldT1 - vt1 * *(pEffT1 + ci)
+						var newT2 = oldT2 - vt2 * *(pEffT2 + ci)
+						let maxFric = *(pMu + ci) * newN
+						let fSq = newT1 * newT1 + newT2 * newT2
+						if fSq > maxFric * maxFric {
+							let fLen = math.Sqrt(fSq)
+							if fLen > 1e-12 {
+								let s = maxFric / fLen
+								newT1 = newT1 * s
+								newT2 = newT2 * s
+							} else {
+								newT1 = 0.0
+								newT2 = 0.0
+							}
+						}
+						let applyT1 = newT1 - oldT1
+						let applyT2 = newT2 - oldT2
+						*(pImpT1 + ci) = newT1
+						*(pImpT2 + ci) = newT2
+						if applyT1 != 0.0 || applyT2 != 0.0 {
+							let fix = t1x * applyT1 + t2x * applyT2
+							let fiy = t1y * applyT1 + t2y * applyT2
+							let fiz = t1z * applyT1 + t2z * applyT2
+							ApplyImpulsePtr(
+								pVx,
+								pVy,
+								pVz,
+								pWx,
+								pWy,
+								pWz,
+								pInvM,
+								pInvI,
+								ia,
+								-fix,
+								-fiy,
+								-fiz,
+								rAx,
+								rAy,
+								rAz
+							)
+							ApplyImpulsePtr(
+								pVx,
+								pVy,
+								pVz,
+								pWx,
+								pWy,
+								pWz,
+								pInvM,
+								pInvI,
+								ib,
+								fix,
+								fiy,
+								fiz,
+								rBx,
+								rBy,
+								rBz
+							)
+						}
+
+						ci += 1
+					}
+					iter += 1
+				}
+			}
+		}
+	}
+
+	/// Writes solved velocities and accumulated impulses back to `bodies` and `manifolds`.
+	fun UnpackVelocitiesAndImpulses(self, var bodies: List[Body3d], var manifolds: List[ContactManifold3d]) {
+		var bi: I64 = 0
+		for bi < bodies.Len() {
+			var b = bodies[bi]
+			if b.alive && IsDynamicBody(b) && !b.sleeping {
+				b.linearVelocity = vecmath.Vec3.New(self.bVx[bi], self.bVy[bi], self.bVz[bi])
+				b.angularVelocity = vecmath.Vec3.New(self.bWx[bi], self.bWy[bi], self.bWz[bi])
+				bodies[bi] = b
+			}
+			bi += 1
+		}
+		var ci: I64 = 0
+		for ci < self.cBodyA.Len() {
+			let mi = self.cManifoldIdx[ci] as I64
+			let pi = self.cPointIdx[ci] as I64
+			var m = manifolds[mi]
+			var cp = m.points[pi]
+			cp.normalImpulse = self.cImpN[ci]
+			cp.tangentImpulse1 = self.cImpT1[ci]
+			cp.tangentImpulse2 = self.cImpT2[ci]
+			m.points[pi] = cp
+			manifolds[mi] = m
+			ci += 1
+		}
+	}
+}

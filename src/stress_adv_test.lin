@@ -1,0 +1,394 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import core.mem
+import std.testing
+import vecmath
+
+fun AdvNextU64(var state: U64) -> U64 {
+	state = state * 6364136223846793005u64 + 1442695040888963407u64
+	state
+}
+
+fun AdvUnitF64(var state: U64) -> F64 {
+	(AdvNextU64(var state) >> 11u64) as F64 / 9007199254740992.0
+}
+
+fun AdvRange(var state: U64, lo: F64, hi: F64) -> F64 {
+	lo + (hi - lo) * AdvUnitF64(var state)
+}
+
+fun BuildArenaWorld(bodyCount: I64) -> World3d {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = true
+	opts.velocityIterations = 6
+	opts.positionIterations = 2
+	var w = match World3d.New(opts) {
+		.Ok(world) => world
+		.Err(e) => panic ("World3d.New failed: " + e.ToString())
+	}
+
+	// Floor and 4 walls
+	let walls: List[Body3d] = [
+		Body3d{
+			bodyType: .Static
+			collider: .Box{ halfExtents: vecmath.Vec3.New(12.0, 0.5, 12.0) }
+			position: vecmath.Vec3.New(0.0, -0.5, 0.0)
+		},
+		Body3d{
+			bodyType: .Static
+			collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 6.0, 12.0) }
+			position: vecmath.Vec3.New(-11.5, 5.5, 0.0)
+		},
+		Body3d{
+			bodyType: .Static
+			collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 6.0, 12.0) }
+			position: vecmath.Vec3.New(11.5, 5.5, 0.0)
+		},
+		Body3d{
+			bodyType: .Static
+			collider: .Box{ halfExtents: vecmath.Vec3.New(12.0, 6.0, 0.5) }
+			position: vecmath.Vec3.New(0.0, 5.5, -11.5)
+		},
+		Body3d{
+			bodyType: .Static
+			collider: .Box{ halfExtents: vecmath.Vec3.New(12.0, 6.0, 0.5) }
+			position: vecmath.Vec3.New(0.0, 5.5, 11.5)
+		}
+	]
+	var wi: I64 = 0
+	for wi < walls.Len() {
+		match w.AddBody(walls[wi]) {
+			.Ok(_) => {}
+			.Err(e) => panic ("wall AddBody failed: " + e.ToString())
+		}
+		wi += 1
+	}
+
+	var i: I64 = 0
+	for i < bodyCount {
+		let col = i % 6
+		let row = i / 6 % 5
+		let layer = i / 30
+		let pos = vecmath.Vec3.New(-6.0 + col as F64 * 2.2, 1.2 + layer as F64 * 1.8, -5.0 + row as F64 * 2.2)
+		let shape: Collider3d = if i % 3 == 0 {
+			.Sphere{ radius: 0.45 }
+		} else if i % 3 == 1 {
+			.Box{ halfExtents: vecmath.Vec3.New(0.45, 0.45, 0.45) }
+		} else {
+			.Capsule{ halfHeight: 0.35; radius: 0.35 }
+		}
+		match w.AddBody(Body3d{
+			bodyType: .Dynamic
+			collider: shape
+			position: pos
+			mass: 1.0
+			restitution: 0.2
+			friction: 0.5
+		}) {
+			.Ok(_) => {}
+			.Err(e) => panic ("dynamic AddBody failed: " + e.ToString())
+		}
+		i += 1
+	}
+	w
+}
+
+/// Layer 3 concurrency test placed FIRST in file (per Spec 21 C19).
+/// 4 goroutines share a read-only `World3d` snapshot running 500 mixed spatial queries each.
+@Test
+fun TestConcurrentSpatialQueriesRace(t: ^testing.Test) {
+	let w = BuildArenaWorld(40)
+	let workers: List[Task[I64]] = []
+	var wid: I64 = 0
+	for wid < 4 {
+		let seed = (wid + 1) as U64 * 123456789u64
+		let task = spawn {
+			var rng = seed
+			var checksum: I64 = 0
+			var outIds: List[BodyId3d] = []
+			var q: I64 = 0
+			for q < 500 {
+				let ox = AdvRange(var rng, -10.0, 10.0)
+				let oy = AdvRange(var rng, 0.5, 6.0)
+				let oz = AdvRange(var rng, -10.0, 10.0)
+				let dx = AdvRange(var rng, -1.0, 1.0)
+				let dy = AdvRange(var rng, -1.0, 1.0)
+				let dz = AdvRange(var rng, -1.0, 1.0)
+				let ray = vecmath.Ray3.New(vecmath.Vec3.New(ox, oy, oz), vecmath.Vec3.New(dx, dy, dz))
+				let rh = w.Raycast(ray, 25.0)
+				if rh.hit {
+					checksum += 1
+				}
+				let sh = w.SweepSphere(vecmath.Vec3.New(ox, oy, oz), 0.3, vecmath.Vec3.New(dx, dy, dz), 20.0)
+				if sh.hit {
+					checksum += 1
+				}
+				outIds.Clear()
+				let lo = vecmath.Vec3.New(ox - 2.0, oy - 2.0, oz - 2.0)
+				let hi = vecmath.Vec3.New(ox + 2.0, oy + 2.0, oz + 2.0)
+				checksum += w.OverlapAabb(vecmath.Aabb3.New(lo, hi), var outIds)
+				q += 1
+			}
+			checksum
+		}
+		workers.Push(task)
+		wid += 1
+	}
+
+	var totalHits: I64 = 0
+	var j: I64 = 0
+	for j < workers.Len() {
+		totalHits += workers[j].Join()
+		j += 1
+	}
+	t.Assert(totalHits > 0)
+}
+
+/// Layer 2 adversarial matrix: limits (limit vs limit+1), invalid colliders, NaN/Inf, degenerate cases.
+@Test
+fun TestAdversarialLimitsAndColliders(t: ^testing.Test) {
+	// maxBodies limit vs limit+1
+	var opts = Physics3dOptions.Default()
+	opts.limits.maxBodies = 3
+	opts.limits.maxHullVertices = 4
+	opts.limits.maxOverlapResults = 2
+	var w = match World3d.New(opts) {
+		.Ok(world) => world
+		.Err(e) => panic ("World3d.New failed: " + e.ToString())
+	}
+	var i: I64 = 0
+	for i < 3 {
+		match w.AddBody(Body3d{
+			bodyType: .Static
+			collider: .Sphere{ radius: 0.5 }
+			position: vecmath.Vec3.New(i as F64 * 0.1, 0.0, 0.0)
+		}) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("expected body within maxBodies to succeed: " + e.ToString())
+		}
+		i += 1
+	}
+	match w.AddBody(Body3d{
+		bodyType: .Static
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.Zero()
+	}) {
+		.Ok(_) => t.Fail("maxBodies + 1 must fail")
+		.Err(e) => {
+			let isLim = match e.kind {
+				.LimitExceeded => true
+				_ => false
+			}
+			t.Assert(isLim)
+			t.Assert(e.ToString().Len() > 0)
+		}
+	}
+
+	// maxOverlapResults truncation
+	var ov: List[BodyId3d] = []
+	let ovCount = w.OverlapAabb(
+		vecmath.Aabb3.New(vecmath.Vec3.New(-10.0, -10.0, -10.0), vecmath.Vec3.New(10.0, 10.0, 10.0)),
+		var ov
+	)
+	t.Equal(ovCount, 2)
+	t.Equal(ov.Len(), 2)
+
+	// maxHullVertices limit (4 passes) vs limit+1 (5 fails)
+	let tetra: List[vecmath.Vec3] = [
+		vecmath.Vec3.New(0.0, 0.0, 0.0), vecmath.Vec3.New(1.0, 0.0, 0.0),
+		vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(0.0, 0.0, 1.0)
+	]
+	let tetraHull: Collider3d = .ConvexHull{ vertices: tetra }
+	match tetraHull.Validate(opts.limits) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("4-vertex hull should pass maxHullVertices=4: " + e.ToString())
+	}
+	let fiveVerts: List[vecmath.Vec3] = [
+		vecmath.Vec3.New(0.0, 0.0, 0.0), vecmath.Vec3.New(1.0, 0.0, 0.0),
+		vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(0.0, 0.0, 1.0),
+		vecmath.Vec3.New(1.0, 1.0, 1.0)
+	]
+	let fiveHull: Collider3d = .ConvexHull{ vertices: fiveVerts }
+	match fiveHull.Validate(opts.limits) {
+		.Ok(_) => t.Fail("5-vertex hull must fail maxHullVertices=4")
+		.Err(e) => {
+			let isLim = match e.kind {
+				.LimitExceeded => true
+				_ => false
+			}
+			t.Assert(isLim)
+		}
+	}
+
+	// Invalid colliders & coplanar hull
+	let defLim = Physics3dLimits.Default()
+	let badColliders: List[Collider3d] = [
+		.Sphere{ radius: -1.0 },
+		.Sphere{ radius: 0.0 },
+		.Box{ halfExtents: vecmath.Vec3.New(0.0, 1.0, 1.0) },
+		.Box{ halfExtents: vecmath.Vec3.New(1.0, -0.5, 1.0) },
+		.Capsule{ halfHeight: -0.1; radius: 0.5 },
+		.Capsule{ halfHeight: 0.5; radius: 0.0 },
+		.ConvexHull{
+			vertices: [
+				vecmath.Vec3.New(0.0, 0.0, 0.0), vecmath.Vec3.New(1.0, 0.0, 0.0),
+				vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(1.0, 1.0, 0.0)
+			]
+		}
+	]
+	var bi: I64 = 0
+	for bi < badColliders.Len() {
+		match badColliders[bi].Validate(defLim) {
+			.Ok(_) => t.Fail("invalid collider must fail validation")
+			.Err(e) => {
+				let isCol = match e.kind {
+					.InvalidCollider => true
+					_ => false
+				}
+				t.Assert(isCol)
+			}
+		}
+		bi += 1
+	}
+
+	// NaN / Inf / invalid dtSec / zero-length quaternion / concentric boxes
+	let nanVal = 0.0 / 0.0
+	let infVal = 1.0 / 0.0
+	var wc = match World3d.New(Physics3dOptions.Default()) {
+		.Ok(world) => world
+		.Err(e) => panic ("World3d.New failed: " + e.ToString())
+	}
+	match wc.AddBody(Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.New(nanVal, 0.0, 0.0)
+		mass: 1.0
+	}) {
+		.Ok(_) => t.Fail("NaN position must fail")
+		.Err(_) => {}
+	}
+	match wc.AddBody(Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.New(infVal, 0.0, 0.0)
+		mass: 1.0
+	}) {
+		.Ok(_) => t.Fail("Inf position must fail")
+		.Err(_) => {}
+	}
+	match wc.AddBody(Body3d{ bodyType: .Dynamic; collider: .Sphere{ radius: 0.5 }; mass: 0.0 }) {
+		.Ok(_) => t.Fail("zero mass dynamic body must fail")
+		.Err(_) => {}
+	}
+	match wc.Step(0.0) {
+		.Ok(_) => t.Fail("dtSec=0 must fail")
+		.Err(_) => {}
+	}
+	match wc.Step(-0.016) {
+		.Ok(_) => t.Fail("negative dtSec must fail")
+		.Err(_) => {}
+	}
+
+	// Zero-length quaternion resets cleanly to identity; concentric boxes survive EPA/SAT without NaN
+	let bA = match wc.AddBody(Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+		position: vecmath.Vec3.Zero()
+		rotation: vecmath.Quat.New(0.0, 0.0, 0.0, 0.0)
+		mass: 1.0
+	}) {
+		.Ok(id) => id
+		.Err(e) => panic ("AddBody failed: " + e.ToString())
+	}
+	let bB = match wc.AddBody(Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+		position: vecmath.Vec3.Zero()
+		mass: 1.0
+	}) {
+		.Ok(id) => id
+		.Err(e) => panic ("AddBody failed: " + e.ToString())
+	}
+	// Also verify concentric GJK+EPA direct call stays finite
+	let deg = CollideGjkEpa(
+		.Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) },
+		vecmath.Vec3.Zero(),
+		vecmath.Mat3.Identity(),
+		.Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) },
+		vecmath.Vec3.Zero(),
+		vecmath.Mat3.Identity(),
+		defLim
+	)
+	t.Assert(deg.hit)
+	t.Assert(IsFiniteVec3(deg.normal))
+	t.Assert(IsFiniteF64(deg.penetration))
+
+	var step: I64 = 0
+	for step < 10 {
+		match wc.Step(1.0 / 60.0) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("concentric step failed: " + e.ToString())
+		}
+		step += 1
+	}
+	match wc.GetBody(bA) {
+		.Some(ba) => {
+			t.Assert(IsFiniteVec3(ba.position))
+			t.Assert(IsFiniteQuat(ba.rotation))
+		}
+		.None => t.Fail("bA missing")
+	}
+	match wc.GetBody(bB) {
+		.Some(bb) => {
+			t.Assert(IsFiniteVec3(bb.position))
+			t.Assert(IsFiniteQuat(bb.rotation))
+		}
+		.None => t.Fail("bB missing")
+	}
+}
+
+/// Layer 3 stress & bit-exact determinism test: 120 dynamic bodies, 120 frames, run twice.
+@Test
+fun TestStress120Bodies120FramesDeterminism(t: ^testing.Test) {
+	var w1 = BuildArenaWorld(120)
+	var w2 = BuildArenaWorld(120)
+
+	var frame: I64 = 0
+	for frame < 120 {
+		match w1.Step(1.0 / 60.0) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("w1 Step failed: " + e.ToString())
+		}
+		match w2.Step(1.0 / 60.0) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("w2 Step failed: " + e.ToString())
+		}
+		frame += 1
+	}
+
+	t.Equal(w1.stepCount, 120u64)
+	t.Equal(w2.stepCount, 120u64)
+
+	var i: I64 = 0
+	for i < w1.bodies.Len() {
+		let a = w1.bodies[i]
+		let b = w2.bodies[i]
+		t.Assert(IsFiniteVec3(a.position))
+		t.Assert(IsFiniteQuat(a.rotation))
+		t.Assert(a.position.y > -2.0)
+
+		// Bit-exact determinism verification across independent runs
+		// SAFETY: BitCast reinterprets 64-bit IEEE-754 float value bits as U64 for bit-exact equality.
+		unsafe {
+			t.Equal(mem.BitCast[U64, F64](a.position.x), mem.BitCast[U64, F64](b.position.x))
+			t.Equal(mem.BitCast[U64, F64](a.position.y), mem.BitCast[U64, F64](b.position.y))
+			t.Equal(mem.BitCast[U64, F64](a.position.z), mem.BitCast[U64, F64](b.position.z))
+			t.Equal(mem.BitCast[U64, F64](a.rotation.x), mem.BitCast[U64, F64](b.rotation.x))
+			t.Equal(mem.BitCast[U64, F64](a.rotation.y), mem.BitCast[U64, F64](b.rotation.y))
+			t.Equal(mem.BitCast[U64, F64](a.rotation.z), mem.BitCast[U64, F64](b.rotation.z))
+			t.Equal(mem.BitCast[U64, F64](a.rotation.w), mem.BitCast[U64, F64](b.rotation.w))
+		}
+		i += 1
+	}
+}

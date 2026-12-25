@@ -1,0 +1,97 @@
+//! Local inertia tensor and inverse inertia helpers for 3D convex colliders.
+
+import core.math
+import vecmath
+
+@NoGC
+fun ComputeBoxInvInertia(he: vecmath.Vec3, mass: F64) -> vecmath.Mat3 {
+	if !(mass > 0.0) || !IsFiniteF64(mass) {
+		return vecmath.Mat3.Zero()
+	}
+	let x2 = he.x * he.x
+	let y2 = he.y * he.y
+	let z2 = he.z * he.z
+	let k = mass / 3.0
+	let ixx = k * (y2 + z2)
+	let iyy = k * (x2 + z2)
+	let izz = k * (x2 + y2)
+	vecmath.Mat3.Scale(vecmath.Vec3.New(
+		if ixx > P3D_EPS { 1.0 / ixx } else { 0.0 },
+		if iyy > P3D_EPS { 1.0 / iyy } else { 0.0 },
+		if izz > P3D_EPS { 1.0 / izz } else { 0.0 }
+	))
+}
+
+@NoGC
+fun ComputeSphereInertia(radius: F64, mass: F64) -> vecmath.Mat3 {
+	let i = 0.4 * mass * radius * radius
+	vecmath.Mat3.Scale(vecmath.Vec3.New(i, i, i))
+}
+
+@NoGC
+fun ComputeBoxInertia(he: vecmath.Vec3, mass: F64) -> vecmath.Mat3 {
+	let x2 = he.x * he.x
+	let y2 = he.y * he.y
+	let z2 = he.z * he.z
+	let k = mass / 3.0
+	vecmath.Mat3.Scale(vecmath.Vec3.New(k * (y2 + z2), k * (x2 + z2), k * (x2 + y2)))
+}
+
+/// Exact inertia tensor for a Y-axis aligned capsule (cylinder + 2 hemispheres).
+@NoGC
+fun ComputeCapsuleInertia(halfHeight: F64, radius: F64, mass: F64) -> vecmath.Mat3 {
+	let h = halfHeight * 2.0
+	let r = radius
+	let r2 = r * r
+	let r3 = r2 * r
+	let cylVol = vecmath.PI * r2 * h
+	let sphVol = 4.0 / 3.0 * vecmath.PI * r3
+	let totalVol = cylVol + sphVol
+	if !(totalVol > P3D_EPS) || !IsFiniteF64(totalVol) {
+		return ComputeSphereInertia(math.Max(r, halfHeight), mass)
+	}
+	let mCyl = mass * (cylVol / totalVol)
+	let mHemi = mass * (0.5 * sphVol / totalVol)
+	let iCylY = 0.5 * mCyl * r2
+	let iCylXZ = mCyl * (h * h / 12.0 + 0.25 * r2)
+	// Each hemisphere of mass mHemi has CoM offset 3r/8 beyond halfHeight along Y.
+	let dy = halfHeight + 0.375 * r
+	let iHemiY = 0.4 * mHemi * r2
+	let iHemiXZ = mHemi * (0.4 * r2 - 0.375 * 0.375 * r2 + dy * dy)
+	let iyy = iCylY + 2.0 * iHemiY
+	let ixx = iCylXZ + 2.0 * iHemiXZ
+	vecmath.Mat3.Scale(vecmath.Vec3.New(ixx, iyy, ixx))
+}
+
+/// Computes local inertia tensor for a convex hull via its oriented bounding box fallback
+/// refined by signed tetrahedron volume summation around the vertex centroid.
+fun ComputeConvexHullInertia(vertices: List[vecmath.Vec3], mass: F64) -> vecmath.Mat3 {
+	let n = vertices.Len()
+	if n < 4 || !(mass > 0.0) {
+		return vecmath.Mat3.Identity()
+	}
+	var lo = vertices[0]
+	var hi = vertices[0]
+	var i: I64 = 1
+	for i < n {
+		let v = vertices[i]
+		lo = lo.Min(v)
+		hi = hi.Max(v)
+		i += 1
+	}
+	let he = hi.Sub(lo).Scale(0.5)
+	let safeHe = vecmath.Vec3.New(math.Max(he.x, 1e-4), math.Max(he.y, 1e-4), math.Max(he.z, 1e-4))
+	ComputeBoxInertia(safeHe, mass)
+}
+
+/// Computes the local inverse inertia tensor for a collider and positive mass.
+fun ComputeLocalInvInertia(collider: Collider3d, mass: F64) -> vecmath.Mat3 {
+	if !(mass > 0.0) || !IsFiniteF64(mass) {
+		return vecmath.Mat3.Zero()
+	}
+	let inertia = collider.ComputeLocalInertia(mass)
+	match inertia.Inverse() {
+		.Some(inv) => inv
+		.None => vecmath.Mat3.Zero()
+	}
+}

@@ -1,0 +1,489 @@
+//! Read-only BVH-accelerated spatial queries: `Raycast`, `SweepSphere`, `OverlapAabb`.
+//!
+//! All query helpers avoid mutating `World3d`, making concurrent read-only calls `--race` safe.
+
+import core.math
+import vecmath
+
+/// Fast slab intersection test between a ray segment `[0, maxDist]` and an `Aabb3`.
+@NoGC
+fun RayIntersectsAabbFast(
+	origin: vecmath.Vec3,
+	invDir: vecmath.Vec3,
+	dir: vecmath.Vec3,
+	box3: vecmath.Aabb3,
+	maxDist: F64
+) -> Bool {
+	var tMin: F64 = 0.0
+	var tMax = maxDist
+
+	if math.Abs(dir.x) <= 1e-15 {
+		if origin.x < box3.min.x || origin.x > box3.max.x {
+			return false
+		}
+	} else {
+		var t1 = (box3.min.x - origin.x) * invDir.x
+		var t2 = (box3.max.x - origin.x) * invDir.x
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return false
+		}
+	}
+
+	if math.Abs(dir.y) <= 1e-15 {
+		if origin.y < box3.min.y || origin.y > box3.max.y {
+			return false
+		}
+	} else {
+		var t1 = (box3.min.y - origin.y) * invDir.y
+		var t2 = (box3.max.y - origin.y) * invDir.y
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return false
+		}
+	}
+
+	if math.Abs(dir.z) <= 1e-15 {
+		if origin.z < box3.min.z || origin.z > box3.max.z {
+			return false
+		}
+	} else {
+		var t1 = (box3.min.z - origin.z) * invDir.z
+		var t2 = (box3.max.z - origin.z) * invDir.z
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return false
+		}
+	}
+
+	tMax >= 0.0
+}
+
+/// Intersects a ray `[origin, origin + unitDir * maxDist]` against a single collider
+/// with optional Minkowski sphere expansion `sweepRadius`.
+@NoGC
+fun RaycastExpandedBody(
+	bodyId: BodyId3d,
+	body: Body3d,
+	origin: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	maxDist: F64,
+	sweepRadius: F64
+) -> RaycastHit3d {
+	let q = SafeQuatNormalize(body.rotation)
+	let qInv = q.Conjugate()
+	let localOrigin = qInv.RotateVec3(origin.Sub(body.position))
+	let localDir = qInv.RotateVec3(unitDir)
+	let localRay = vecmath.Ray3{ origin: localOrigin; dir: localDir }
+
+	var localHit = vecmath.RayHit3{
+		hit: false
+		distance: 0.0
+		point: vecmath.Vec3.Zero()
+		normal: vecmath.Vec3.Zero()
+	}
+
+	match body.collider {
+		.Sphere{ radius } => {
+			let r = radius + sweepRadius
+			let sph = vecmath.BoundingSphere.New(vecmath.Vec3.Zero(), r)
+			if localOrigin.LenSq() <= r * r {
+				return RaycastHit3d{
+					hit: true
+					bodyId: bodyId
+					distance: 0.0
+					point: origin
+					normal: -unitDir
+				}
+			}
+			localHit = localRay.IntersectSphere(sph)
+		}
+		.Box{ halfExtents: he } => {
+			let expHe = vecmath.Vec3.New(he.x + sweepRadius, he.y + sweepRadius, he.z + sweepRadius)
+			let aabb = vecmath.Aabb3.FromCenterHalfExtents(vecmath.Vec3.Zero(), expHe)
+			if aabb.ContainsPoint(localOrigin) {
+				if sweepRadius <= 0.0 {
+					return RaycastHit3d{
+						hit: true
+						bodyId: bodyId
+						distance: 0.0
+						point: origin
+						normal: -unitDir
+					}
+				}
+				// Exact check for rounded box corners/edges when sweeping a sphere
+				let distSq = localOrigin.Sub(vecmath.Aabb3.FromCenterHalfExtents(vecmath.Vec3.Zero(), he).ClosestPoint(localOrigin)).LenSq()
+				if distSq <= sweepRadius * sweepRadius {
+					return RaycastHit3d{
+						hit: true
+						bodyId: bodyId
+						distance: 0.0
+						point: origin
+						normal: -unitDir
+					}
+				}
+			}
+			if sweepRadius <= 0.0 {
+				localHit = localRay.IntersectAabb(aabb)
+			} else {
+				// Conservative GJK raycast for exact rounded OBB + sphere sweep
+				return GjkSweepExpanded(bodyId, body, origin, unitDir, maxDist, sweepRadius)
+			}
+		}
+		.Capsule{ halfHeight; radius } => {
+			let r = radius + sweepRadius
+			let cap = vecmath.Capsule3.New(
+				vecmath.Vec3.New(0.0, -halfHeight, 0.0),
+				vecmath.Vec3.New(0.0, halfHeight, 0.0),
+				r
+			)
+			if cap.ContainsPoint(localOrigin) {
+				return RaycastHit3d{
+					hit: true
+					bodyId: bodyId
+					distance: 0.0
+					point: origin
+					normal: -unitDir
+				}
+			}
+			localHit = localRay.IntersectCapsule(cap)
+		}
+		_ => {
+			return GjkSweepExpanded(bodyId, body, origin, unitDir, maxDist, sweepRadius)
+		}
+	}
+
+	if !localHit.hit || localHit.distance > maxDist || localHit.distance < 0.0 {
+		return MissRaycastHit()
+	}
+	let worldPt = q.RotateVec3(localHit.point).Add(body.position)
+	let worldNormal = SafeNormalizeOr(q.RotateVec3(localHit.normal), -unitDir)
+	RaycastHit3d{
+		hit: true
+		bodyId: bodyId
+		distance: localHit.distance
+		point: worldPt
+		normal: worldNormal
+	}
+}
+
+/// Conservative advancement / GJK raycast against an expanded convex collider.
+@NoGC
+fun GjkSweepExpanded(
+	bodyId: BodyId3d,
+	body: Body3d,
+	origin: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	maxDist: F64,
+	sweepRadius: F64
+) -> RaycastHit3d {
+	let rot = SafeQuatNormalize(body.rotation).ToMat3()
+	let rotT = rot.Transpose()
+	var t: F64 = 0.0
+	var iter: I64 = 0
+	for iter < 48 {
+		let curPos = origin.Add(unitDir.Scale(t))
+		let distAndNormal = ClosestDistToExpandedCollider(body.collider, body.position, rot, rotT, sweepRadius, curPos)
+		let d = distAndNormal.0
+		let n = distAndNormal.1
+		if d <= 1e-4 {
+			let hitPt = curPos.Sub(n.Scale(sweepRadius))
+			return RaycastHit3d{
+				hit: true
+				bodyId: bodyId
+				distance: t
+				point: if sweepRadius > 0.0 { hitPt } else { curPos }
+				normal: if t <= 1e-6 {
+					-unitDir
+				} else {
+					SafeNormalizeOr(n, -unitDir)
+				}
+			}
+		}
+		let denom = -n.Dot(unitDir)
+		// If moving away from the separating plane, we cannot hit along this direction
+		if denom <= 1e-9 && d > sweepRadius + 1e-4 {
+			return MissRaycastHit()
+		}
+		let step = if denom > 0.1 { d / denom } else { d }
+		t = t + math.Max(step, 1e-4)
+		if t > maxDist {
+			return MissRaycastHit()
+		}
+		iter += 1
+	}
+	MissRaycastHit()
+}
+
+/// Returns `(signedDistOrLowerBound, outwardNormal)` from `point` to expanded convex collider
+/// using GJK closest-point search (for ConvexHull) or analytic distance (for Box).
+@NoGC
+fun ClosestDistToExpandedCollider(
+	collider: Collider3d,
+	pos: vecmath.Vec3,
+	rot: vecmath.Mat3,
+	rotT: vecmath.Mat3,
+	extraRadius: F64,
+	point: vecmath.Vec3
+) -> struct(F64, vecmath.Vec3) {
+	match collider {
+		.Box{ halfExtents: he } => {
+			let lp = rotT.MulVec3(point.Sub(pos))
+			let cx = ClampF64(lp.x, -he.x, he.x)
+			let cy = ClampF64(lp.y, -he.y, he.y)
+			let cz = ClampF64(lp.z, -he.z, he.z)
+			let delta = lp.Sub(vecmath.Vec3.New(cx, cy, cz))
+			let dist = delta.Len()
+			if dist > 1e-12 {
+				let wn = SafeNormalizeOr(rot.MulVec3(delta.Scale(1.0 / dist)), vecmath.Vec3.UnitY())
+				return .(dist - extraRadius, wn)
+			}
+			return .(-extraRadius, vecmath.Vec3.UnitY())
+		}
+		_ => {
+			// Iterative separating-plane query via support mapping
+			var dir = point.Sub(pos)
+			if dir.LenSq() <= 1e-16 {
+				dir = vecmath.Vec3.UnitY()
+			}
+			var n = SafeNormalizeOr(dir, vecmath.Vec3.UnitY())
+			var bestSep: F64 = -P3D_F64_MAX
+			var bestN = n
+			var iter: I64 = 0
+			for iter < 16 {
+				let sup = SupportWorldExpanded(collider, pos, rot, rotT, extraRadius, n)
+				let sep = point.Sub(sup).Dot(n)
+				if sep > bestSep {
+					bestSep = sep
+					bestN = n
+				}
+				if sep <= 1e-5 {
+					break
+				}
+				let nextDir = point.Sub(sup)
+				if nextDir.LenSq() <= 1e-16 {
+					break
+				}
+				n = SafeNormalizeOr(nextDir, n)
+				iter += 1
+			}
+			.(bestSep, bestN)
+		}
+	}
+}
+
+/// BVH-accelerated read-only raycast across all live bodies.
+fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, maxDistance: F64) -> RaycastHit3d {
+	if !IsFiniteVec3(ray.origin) || !IsFiniteVec3(ray.dir) || !IsFiniteF64(maxDistance) || maxDistance < 0.0 {
+		return MissRaycastHit()
+	}
+	let dLenSq = ray.dir.LenSq()
+	if !(dLenSq > P3D_LEN_SQ_EPS) || bvh.root < 0 {
+		return MissRaycastHit()
+	}
+	let unitDir = ray.dir.Scale(1.0 / math.Sqrt(dLenSq))
+	let invDir = vecmath.Vec3.New(
+		if math.Abs(unitDir.x) > 1e-15 {
+			1.0 / unitDir.x
+		} else {
+			0.0
+		},
+		if math.Abs(unitDir.y) > 1e-15 {
+			1.0 / unitDir.y
+		} else {
+			0.0
+		},
+		if math.Abs(unitDir.z) > 1e-15 {
+			1.0 / unitDir.z
+		} else {
+			0.0
+		}
+	)
+
+	var best = MissRaycastHit()
+	var bestDist = maxDistance
+	let stack: List[I32] = []
+	stack.Push(bvh.root)
+	for stack.Len() > 0 {
+		let idx = match stack.Pop() {
+			.Some(v) => v
+			.None => break
+		}
+		let node = bvh.nodes[idx as I64]
+		if !RayIntersectsAabbFast(ray.origin, invDir, unitDir, node.aabb, bestDist) {
+			continue
+		}
+		if BvhIsLeaf(node) {
+			let bIdx = node.bodyIdx
+			if bIdx < 0 || bIdx as I64 >= bodies.Len() {
+				continue
+			}
+			let body = bodies[bIdx as I64]
+			if !body.alive {
+				continue
+			}
+			let id = BodyId3d{ index: bIdx; generation: body.generation }
+			let h = RaycastExpandedBody(id, body, ray.origin, unitDir, bestDist, 0.0)
+			if h.hit && (!best.hit || h.distance < best.distance) {
+				best = h
+				bestDist = h.distance
+			}
+		} else {
+			stack.Push(node.left)
+			stack.Push(node.right)
+		}
+	}
+	best
+}
+
+/// BVH-accelerated read-only sphere sweep across all live bodies.
+fun WorldSweepSphere(
+	bodies: List[Body3d],
+	bvh: DynamicBvh3d,
+	origin: vecmath.Vec3,
+	radius: F64,
+	dir: vecmath.Vec3,
+	maxDistance: F64
+) -> RaycastHit3d {
+	if !IsFiniteVec3(origin) || !IsFiniteVec3(dir) || !IsFiniteF64(radius) || radius < 0.0 ||
+			!IsFiniteF64(maxDistance) || maxDistance < 0.0 {
+		return MissRaycastHit()
+	}
+	let dLenSq = dir.LenSq()
+	if !(dLenSq > P3D_LEN_SQ_EPS) || bvh.root < 0 {
+		return MissRaycastHit()
+	}
+	let unitDir = dir.Scale(1.0 / math.Sqrt(dLenSq))
+	let invDir = vecmath.Vec3.New(
+		if math.Abs(unitDir.x) > 1e-15 {
+			1.0 / unitDir.x
+		} else {
+			0.0
+		},
+		if math.Abs(unitDir.y) > 1e-15 {
+			1.0 / unitDir.y
+		} else {
+			0.0
+		},
+		if math.Abs(unitDir.z) > 1e-15 {
+			1.0 / unitDir.z
+		} else {
+			0.0
+		}
+	)
+
+	var best = MissRaycastHit()
+	var bestDist = maxDistance
+	let stack: List[I32] = []
+	stack.Push(bvh.root)
+	for stack.Len() > 0 {
+		let idx = match stack.Pop() {
+			.Some(v) => v
+			.None => break
+		}
+		let node = bvh.nodes[idx as I64]
+		let expanded = node.aabb.Expand(radius)
+		if !RayIntersectsAabbFast(origin, invDir, unitDir, expanded, bestDist) {
+			continue
+		}
+		if BvhIsLeaf(node) {
+			let bIdx = node.bodyIdx
+			if bIdx < 0 || bIdx as I64 >= bodies.Len() {
+				continue
+			}
+			let body = bodies[bIdx as I64]
+			if !body.alive {
+				continue
+			}
+			let id = BodyId3d{ index: bIdx; generation: body.generation }
+			let h = RaycastExpandedBody(id, body, origin, unitDir, bestDist, radius)
+			if h.hit && (!best.hit || h.distance < best.distance) {
+				best = h
+				bestDist = h.distance
+			}
+		} else {
+			stack.Push(node.left)
+			stack.Push(node.right)
+		}
+	}
+	best
+}
+
+/// BVH-accelerated read-only AABB overlap query appending live `BodyId3d`s into `out`.
+fun WorldOverlapAabb(
+	bodies: List[Body3d],
+	bvh: DynamicBvh3d,
+	queryAabb: vecmath.Aabb3,
+	limits: Physics3dLimits,
+	var out: List[BodyId3d]
+) -> I64 {
+	if !IsFiniteVec3(queryAabb.min) || !IsFiniteVec3(queryAabb.max) || bvh.root < 0 {
+		return 0
+	}
+	if queryAabb.min.x > queryAabb.max.x || queryAabb.min.y > queryAabb.max.y || queryAabb.min.z > queryAabb.max.z {
+		return 0
+	}
+	var added: I64 = 0
+	let maxRes = limits.maxOverlapResults
+	let stack: List[I32] = []
+	stack.Push(bvh.root)
+	for stack.Len() > 0 && added < maxRes {
+		let idx = match stack.Pop() {
+			.Some(v) => v
+			.None => break
+		}
+		let node = bvh.nodes[idx as I64]
+		if !node.aabb.Intersects(queryAabb) {
+			continue
+		}
+		if BvhIsLeaf(node) {
+			let bIdx = node.bodyIdx
+			if bIdx < 0 || bIdx as I64 >= bodies.Len() {
+				continue
+			}
+			let body = bodies[bIdx as I64]
+			if !body.alive {
+				continue
+			}
+			let tight = body.collider.ComputeWorldAabb(body.position, body.rotation)
+			if tight.Intersects(queryAabb) {
+				out.Push(BodyId3d{ index: bIdx; generation: body.generation })
+				added += 1
+			}
+		} else {
+			stack.Push(node.left)
+			stack.Push(node.right)
+		}
+	}
+	added
+}

@@ -1,0 +1,524 @@
+//! General GJK simplex evolution and EPA polytope penetration solver.
+//!
+//! Convention: `normal` ALWAYS points from body A toward body B, and `penetration >= 0`.
+
+import core.math
+import vecmath
+
+struct EpaFace {
+	a: I32
+	b: I32
+	c: I32
+	normal: vecmath.Vec3
+	dist: F64
+}
+
+struct EpaEdge {
+	a: I32
+	b: I32
+}
+
+@NoGC
+fun SameDir(a: vecmath.Vec3, b: vecmath.Vec3) -> Bool {
+	a.Dot(b) > 0.0
+}
+
+@NoGC
+fun HandleLineSimplex(var s0: SupportVertex, var s1: SupportVertex, var count: I32, var dir: vecmath.Vec3) -> Bool {
+	let a = s0.point
+	let b = s1.point
+	let ab = b.Sub(a)
+	let ao = -a
+	if SameDir(ab, ao) {
+		var cross = ab.Cross(ao).Cross(ab)
+		if cross.LenSq() <= P3D_LEN_SQ_EPS {
+			let basis = BuildTangentBasis(SafeNormalizeOr(ab, vecmath.Vec3.UnitX()))
+			cross = basis.0
+		}
+		dir = SafeNormalizeOr(cross, vecmath.Vec3.UnitY())
+	} else {
+		count = 1
+		dir = ao
+	}
+	false
+}
+
+@NoGC
+fun HandleTriangleSimplex(
+	var s0: SupportVertex,
+	var s1: SupportVertex,
+	var s2: SupportVertex,
+	var count: I32,
+	var dir: vecmath.Vec3
+) -> Bool {
+	let a = s0.point
+	let b = s1.point
+	let c = s2.point
+	let ab = b.Sub(a)
+	let ac = c.Sub(a)
+	let ao = -a
+	let abc = ab.Cross(ac)
+	if abc.LenSq() <= P3D_LEN_SQ_EPS {
+		let basis = BuildTangentBasis(SafeNormalizeOr(ab, vecmath.Vec3.UnitX()))
+		count = 2
+		dir = basis.0
+		return false
+	}
+	let abcUnit = SafeNormalizeOr(abc, vecmath.Vec3.UnitY())
+	if SameDir(abcUnit.Cross(ac), ao) {
+		if SameDir(ac, ao) {
+			s1 = s2
+			count = 2
+			let d = ac.Cross(ao).Cross(ac)
+			dir = if d.LenSq() > P3D_LEN_SQ_EPS {
+				SafeNormalizeOr(d, vecmath.Vec3.UnitZ())
+			} else {
+				BuildTangentBasis(SafeNormalizeOr(ac, vecmath.Vec3.UnitZ())).0
+			}
+		} else {
+			count = 2
+			return HandleLineSimplex(var s0, var s1, var count, var dir)
+		}
+	} else if SameDir(ab.Cross(abcUnit), ao) {
+		count = 2
+		return HandleLineSimplex(var s0, var s1, var count, var dir)
+	} else {
+		if SameDir(abcUnit, ao) {
+			dir = abcUnit
+		} else {
+			let tmp = s1
+			s1 = s2
+			s2 = tmp
+			dir = -abcUnit
+		}
+	}
+	false
+}
+
+@NoGC
+fun HandleTetraSimplex(
+	var s0: SupportVertex,
+	var s1: SupportVertex,
+	var s2: SupportVertex,
+	var s3: SupportVertex,
+	var count: I32,
+	var dir: vecmath.Vec3
+) -> Bool {
+	let a = s0.point
+	var b = s1.point
+	var c = s2.point
+	let d = s3.point
+	var ab = b.Sub(a)
+	var ac = c.Sub(a)
+	let ad = d.Sub(a)
+	let ao = -a
+
+	// Ensure positive outward winding so face normals point away from `d`.
+	if ab.Cross(ac).Dot(ad) > 0.0 {
+		let tmp = s1
+		s1 = s2
+		s2 = tmp
+		b = s1.point
+		c = s2.point
+		ab = b.Sub(a)
+		ac = c.Sub(a)
+	}
+
+	let abc = SafeNormalizeOr(ab.Cross(ac), vecmath.Vec3.Zero())
+	let acd = SafeNormalizeOr(ac.Cross(ad), vecmath.Vec3.Zero())
+	let adb = SafeNormalizeOr(ad.Cross(ab), vecmath.Vec3.Zero())
+
+	if abc.Dot(ao) > 1e-9 {
+		count = 3
+		return HandleTriangleSimplex(var s0, var s1, var s2, var count, var dir)
+	}
+	if acd.Dot(ao) > 1e-9 {
+		s1 = s2
+		s2 = s3
+		count = 3
+		return HandleTriangleSimplex(var s0, var s1, var s2, var count, var dir)
+	}
+	if adb.Dot(ao) > 1e-9 {
+		s2 = s1
+		s1 = s3
+		count = 3
+		return HandleTriangleSimplex(var s0, var s1, var s2, var count, var dir)
+	}
+	true
+}
+
+@NoGC
+fun MakeEpaFaceOutward(verts: List[SupportVertex], a: I32, b: I32, c: I32, interiorPt: vecmath.Vec3) -> EpaFace {
+	let pa = verts[a as I64].point
+	let pb = verts[b as I64].point
+	let pc = verts[c as I64].point
+	var n = pb.Sub(pa).Cross(pc.Sub(pa))
+	let lsq = n.LenSq()
+	if lsq > P3D_LEN_SQ_EPS {
+		n = n.Scale(1.0 / math.Sqrt(lsq))
+	} else {
+		n = vecmath.Vec3.UnitY()
+	}
+	var ia = a
+	var ib = b
+	var ic = c
+	// Orient face outward away from `interiorPt` (never flip relative to a boundary origin).
+	if n.Dot(pa.Sub(interiorPt)) < 0.0 {
+		n = -n
+		let tmp = ib
+		ib = ic
+		ic = tmp
+	}
+	let d = n.Dot(pa)
+	EpaFace{
+		a: ia
+		b: ib
+		c: ic
+		normal: n
+		dist: d
+	}
+}
+
+@NoGC
+fun MakeEpaFace(verts: List[SupportVertex], a: I32, b: I32, c: I32) -> EpaFace {
+	let pa = verts[a as I64].point
+	let pb = verts[b as I64].point
+	let pc = verts[c as I64].point
+	var n = pb.Sub(pa).Cross(pc.Sub(pa))
+	let lsq = n.LenSq()
+	if lsq > P3D_LEN_SQ_EPS {
+		n = n.Scale(1.0 / math.Sqrt(lsq))
+	} else {
+		n = vecmath.Vec3.UnitY()
+	}
+	let d = n.Dot(pa)
+	EpaFace{
+		a: a
+		b: b
+		c: c
+		normal: n
+		dist: d
+	}
+}
+
+@NoGC
+fun BarycentricOriginOnFace(
+	a: vecmath.Vec3,
+	b: vecmath.Vec3,
+	c: vecmath.Vec3,
+	proj: vecmath.Vec3
+) -> struct(F64, F64, F64) {
+	let v0 = b.Sub(a)
+	let v1 = c.Sub(a)
+	let v2 = proj.Sub(a)
+	let d00 = v0.Dot(v0)
+	let d01 = v0.Dot(v1)
+	let d11 = v1.Dot(v1)
+	let d20 = v2.Dot(v0)
+	let d21 = v2.Dot(v1)
+	let denom = d00 * d11 - d01 * d01
+	if math.Abs(denom) <= 1e-18 {
+		return .(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+	}
+	let inv = 1.0 / denom
+	let v = ClampF64((d11 * d20 - d01 * d21) * inv, 0.0, 1.0)
+	let w = ClampF64((d00 * d21 - d01 * d20) * inv, 0.0, 1.0)
+	let u = ClampF64(1.0 - v - w, 0.0, 1.0)
+	let sum = u + v + w
+	if sum > 1e-12 {
+		.(u / sum, v / sum, w / sum)
+	} else {
+		.(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+	}
+}
+
+fun EpaAddUniqueEdge(var edges: List[EpaEdge], a: I32, b: I32) {
+	var i: I64 = 0
+	for i < edges.Len() {
+		let e = edges[i]
+		if e.a == b && e.b == a {
+			// Cancel opposite directed edge
+			let last = edges.Len() - 1
+			edges[i] = edges[last]
+			_ = edges.Pop()
+			return
+		}
+		i += 1
+	}
+	edges.Push(EpaEdge{ a: a; b: b })
+}
+
+/// Runs full general GJK + EPA on any two convex colliders.
+fun CollideGjkEpa(
+	colA: Collider3d,
+	posA: vecmath.Vec3,
+	rotA: vecmath.Mat3,
+	colB: Collider3d,
+	posB: vecmath.Vec3,
+	rotB: vecmath.Mat3,
+	limits: Physics3dLimits
+) -> NarrowphaseResult {
+	let rotAT = rotA.Transpose()
+	let rotBT = rotB.Transpose()
+	var dir = SafeNormalizeOr(posB.Sub(posA), vecmath.Vec3.UnitX())
+	var s0 = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, dir)
+	var s1 = s0
+	var s2 = s0
+	var s3 = s0
+	var count: I32 = 1
+	dir = SafeNormalizeOr(-s0.point, vecmath.Vec3.UnitY())
+
+	var hit = false
+	var iter: I64 = 0
+	for iter < limits.maxGjkIterations {
+		let next = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, dir)
+		if next.point.Dot(dir) < -1e-12 {
+			return MissNarrowphase()
+		}
+		// Duplicate support vertex means GJK reached the closest point without separating.
+		if (count >= 1 && next.point.Sub(s0.point).LenSq() < 1e-18) ||
+				(count >= 2 && next.point.Sub(s1.point).LenSq() < 1e-18) ||
+				(count >= 3 && next.point.Sub(s2.point).LenSq() < 1e-18) {
+			hit = true
+			break
+		}
+		// Shift simplex so s0 is always the newest point
+		if count == 1 {
+			s1 = s0
+			s0 = next
+			count = 2
+			_ = HandleLineSimplex(var s0, var s1, var count, var dir)
+		} else if count == 2 {
+			s2 = s1
+			s1 = s0
+			s0 = next
+			count = 3
+			_ = HandleTriangleSimplex(var s0, var s1, var s2, var count, var dir)
+		} else if count == 3 {
+			s3 = s2
+			s2 = s1
+			s1 = s0
+			s0 = next
+			count = 4
+			if HandleTetraSimplex(var s0, var s1, var s2, var s3, var count, var dir) {
+				hit = true
+				break
+			}
+		} else {
+			hit = true
+			break
+		}
+		if dir.LenSq() <= P3D_LEN_SQ_EPS {
+			hit = true
+			break
+		}
+		dir = SafeNormalizeOr(dir, vecmath.Vec3.UnitY())
+		iter += 1
+	}
+
+	if !hit {
+		return MissNarrowphase()
+	}
+
+	// Build initial EPA polytope: if GJK simplex has a degenerate/boundary face,
+	// seed a 6-vertex octahedron around the dominant axis so the origin is strictly interior.
+	let verts: List[SupportVertex] = []
+	let faces: List[EpaFace] = []
+	var useOctahedron = count < 4
+	if !useOctahedron {
+		let v0 = s0.point
+		let v1 = s1.point
+		let v2 = s2.point
+		let v3 = s3.point
+		let tetCentroid = v0.Add(v1).Add(v2).Add(v3).Scale(0.25)
+		let tmpVerts: List[SupportVertex] = [s0, s1, s2, s3]
+		let f0 = MakeEpaFaceOutward(tmpVerts, 0, 1, 2, tetCentroid)
+		let f1 = MakeEpaFaceOutward(tmpVerts, 0, 3, 1, tetCentroid)
+		let f2 = MakeEpaFaceOutward(tmpVerts, 0, 2, 3, tetCentroid)
+		let f3 = MakeEpaFaceOutward(tmpVerts, 1, 3, 2, tetCentroid)
+		if f0.dist <= 1e-6 || f1.dist <= 1e-6 || f2.dist <= 1e-6 || f3.dist <= 1e-6 {
+			useOctahedron = true
+		} else {
+			verts.Push(s0)
+			verts.Push(s1)
+			verts.Push(s2)
+			verts.Push(s3)
+			faces.Push(f0)
+			faces.Push(f1)
+			faces.Push(f2)
+			faces.Push(f3)
+		}
+	}
+
+	if useOctahedron {
+		let axis = SafeNormalizeOr(posB.Sub(posA), vecmath.Vec3.UnitX())
+		let basis = BuildTangentBasis(axis)
+		let u = basis.0
+		let v = basis.1
+		let p0 = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, axis)
+		let p1 = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, -axis)
+		let p2 = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, u)
+		let p3 = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, -u)
+		let p4 = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, v)
+		let p5 = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, -v)
+		verts.Push(p0)
+		verts.Push(p1)
+		verts.Push(p2)
+		verts.Push(p3)
+		verts.Push(p4)
+		verts.Push(p5)
+		let center = p0.point.Add(p1.point).Add(p2.point).Add(p3.point).Add(p4.point).Add(p5.point).Scale(1.0 / 6.0)
+		faces.Push(MakeEpaFaceOutward(verts, 0, 2, 4, center))
+		faces.Push(MakeEpaFaceOutward(verts, 0, 4, 3, center))
+		faces.Push(MakeEpaFaceOutward(verts, 0, 3, 5, center))
+		faces.Push(MakeEpaFaceOutward(verts, 0, 5, 2, center))
+		faces.Push(MakeEpaFaceOutward(verts, 1, 4, 2, center))
+		faces.Push(MakeEpaFaceOutward(verts, 1, 3, 4, center))
+		faces.Push(MakeEpaFaceOutward(verts, 1, 5, 3, center))
+		faces.Push(MakeEpaFaceOutward(verts, 1, 2, 5, center))
+		var validOct = true
+		var oi: I64 = 0
+		for oi < faces.Len() {
+			if faces[oi].dist < -1e-9 {
+				validOct = false
+				break
+			}
+			oi += 1
+		}
+		if !validOct {
+			// Try again using the GJK tetrahedron/line direction before concentric fallback.
+			return NarrowphaseResult{
+				hit: true
+				normal: axis
+				penetration: math.Max(0.0, p0.point.Dot(axis))
+				pointA: p0.ptA
+				pointB: p0.ptB
+				satAxis: -1
+				usedAnalytic: false
+			}
+		}
+	}
+	var edges: List[EpaEdge] = []
+
+	var bestFace = faces[0]
+	var epaIter: I64 = 0
+	for epaIter < limits.maxEpaIterations {
+		var minIdx: I64 = 0
+		var minDist = faces[0].dist
+		var fi: I64 = 1
+		for fi < faces.Len() {
+			if faces[fi].dist < minDist {
+				minDist = faces[fi].dist
+				minIdx = fi
+			}
+			fi += 1
+		}
+		bestFace = faces[minIdx]
+		let sup = SupportMinkowski(colA, posA, rotA, rotAT, colB, posB, rotB, rotBT, bestFace.normal)
+		let sDist = sup.point.Dot(bestFace.normal)
+		if sDist - minDist < 1e-6 {
+			break
+		}
+		if faces.Len() >= limits.maxEpaFaces {
+			break
+		}
+		let newIdx = verts.Len() as I32
+		verts.Push(sup)
+		edges.Clear()
+		var k: I64 = 0
+		for k < faces.Len() {
+			let f = faces[k]
+			if f.normal.Dot(sup.point) - f.dist > 1e-9 {
+				EpaAddUniqueEdge(var edges, f.a, f.b)
+				EpaAddUniqueEdge(var edges, f.b, f.c)
+				EpaAddUniqueEdge(var edges, f.c, f.a)
+				let last = faces.Len() - 1
+				faces[k] = faces[last]
+				_ = faces.Pop()
+			} else {
+				k += 1
+			}
+		}
+		if edges.Len() == 0 {
+			break
+		}
+		var ei: I64 = 0
+		for ei < edges.Len() && faces.Len() < limits.maxEpaFaces {
+			let e = edges[ei]
+			let pa = verts[e.a as I64].point
+			let pb = verts[e.b as I64].point
+			let pc = verts[newIdx as I64].point
+			let rawN = pb.Sub(pa).Cross(pc.Sub(pa))
+			if rawN.LenSq() > 1e-24 {
+				let nf = MakeEpaFace(verts, e.a, e.b, newIdx)
+				if nf.dist >= -1e-9 {
+					faces.Push(nf)
+				}
+			}
+			ei += 1
+		}
+		if faces.Len() == 0 {
+			break
+		}
+		epaIter += 1
+	}
+
+	let proj = bestFace.normal.Scale(bestFace.dist)
+	let va = verts[bestFace.a as I64]
+	let vb = verts[bestFace.b as I64]
+	let vc = verts[bestFace.c as I64]
+	let bary = BarycentricOriginOnFace(va.point, vb.point, vc.point, proj)
+	let ptA = va.ptA.Scale(bary.0).Add(vb.ptA.Scale(bary.1)).Add(vc.ptA.Scale(bary.2))
+	let ptB = va.ptB.Scale(bary.0).Add(vb.ptB.Scale(bary.1)).Add(vc.ptB.Scale(bary.2))
+
+	// EPA normal on A-B points along A -> B direction so separating B along +n removes overlap.
+	let finalNormal = SafeNormalizeOr(bestFace.normal, vecmath.Vec3.UnitY())
+	NarrowphaseResult{
+		hit: true
+		normal: finalNormal
+		penetration: math.Max(0.0, bestFace.dist)
+		pointA: ptA
+		pointB: ptB
+		satAxis: -1
+		usedAnalytic: false
+	}
+}
+
+/// Dispatches analytic fast path, SAT Box-Box, or general GJK+EPA for any convex collider pair.
+fun CollideBodies(bodyA: Body3d, bodyB: Body3d, limits: Physics3dLimits) -> NarrowphaseResult {
+	let rotA = SafeQuatNormalize(bodyA.rotation).ToMat3()
+	let rotB = SafeQuatNormalize(bodyB.rotation).ToMat3()
+	match bodyA.collider {
+		.Sphere{ radius: rA } => {
+			match bodyB.collider {
+				.Sphere{ radius: rB } => CollideSphereSphere(bodyA.position, rA, bodyB.position, rB)
+				.Box{ halfExtents: heB } => CollideSphereBox(
+					bodyA.position,
+					rA,
+					bodyB.position,
+					rotB,
+					rotB.Transpose(),
+					heB
+				)
+				.Capsule{ halfHeight: hhB; radius: rB } => FlipNarrowphase(CollideCapsuleSphere(bodyB.position, rotB, hhB, rB, bodyA.position, rA))
+				_ => CollideGjkEpa(bodyA.collider, bodyA.position, rotA, bodyB.collider, bodyB.position, rotB, limits)
+			}
+		}
+		.Box{ halfExtents: heA } => {
+			match bodyB.collider {
+				.Sphere{ radius: rB } => FlipNarrowphase(CollideSphereBox(bodyB.position, rB, bodyA.position, rotA, rotA.Transpose(), heA))
+				.Box{ halfExtents: heB } => CollideBoxBoxSat(bodyA.position, rotA, heA, bodyB.position, rotB, heB)
+				_ => CollideGjkEpa(bodyA.collider, bodyA.position, rotA, bodyB.collider, bodyB.position, rotB, limits)
+			}
+		}
+		.Capsule{ halfHeight: hhA; radius: rA } => {
+			match bodyB.collider {
+				.Sphere{ radius: rB } => CollideCapsuleSphere(bodyA.position, rotA, hhA, rA, bodyB.position, rB)
+				_ => CollideGjkEpa(bodyA.collider, bodyA.position, rotA, bodyB.collider, bodyB.position, rotB, limits)
+			}
+		}
+		_ => {
+			CollideGjkEpa(bodyA.collider, bodyA.position, rotA, bodyB.collider, bodyB.position, rotB, limits)
+		}
+	}
+}

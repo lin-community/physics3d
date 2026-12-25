@@ -1,0 +1,91 @@
+# physics3d
+
+Pure-Lin (`[pure]`), deterministic 3D rigid-body physics engine depending only on `lin-community/vecmath`.
+
+## Features
+
+- **Dynamic SAH BVH Broadphase**: Flat-Arena tree with Surface Area Heuristic insertion, AVL balancing, predictive fat AABBs, and lexicographically sorted deterministic pair collection.
+- **Convex Narrowphase**: Analytic fast paths (`Sphere-Sphere`, `Sphere-Box`, `Capsule-Sphere`), face-biased SAT `Box-Box`, and general **GJK + EPA** supporting `Sphere`, `Box`, `Capsule`, and `ConvexHull` with degenerate simplex and octahedron EPA fallbacks.
+- **4-Point Contact Manifolds & Warm Starting**: Sutherland-Hodgman face clipping for `Box-Box`, area-maximizing 4-point reduction, deterministic `featureId` encoding, and persistent impulse warm starting.
+- **`@NoGC` SoA Sequential Impulse Solver**: Reusable Structure-of-Arrays workspace with `fixed` raw-pointer loops, isotropic Coulomb friction cone clamping, and Baumgarte pseudo-position correction (no restitution energy injection on resting stacks).
+- **Island Sleeping**: Flat-array Union-Find contact islands (static/kinematic bodies never merge islands) with cascading wake propagation.
+- **Read-Only Spatial Queries**: BVH-accelerated `Raycast`, `SweepSphere`, and `OverlapAabb` (concurrently safe under `--race`).
+- **Pre-Alloc Safety Budgets**: Configurable `Physics3dLimits` validated before allocating or iterating, structured `Physics3dError` diagnostics, and finite-value guards across every entry point.
+
+## Installation
+
+Add `physics3d` to your `lin.toml`:
+
+```toml
+[dependencies]
+"lin-community/physics3d" = ">=0.1.0"
+```
+
+## Quick Start
+
+```lin
+import physics3d
+import vecmath
+
+fun Example() -> Unit ! physics3d.Physics3dError {
+	var opts = physics3d.Physics3dOptions.Default()
+	var world = try physics3d.World3d.New(opts)
+
+	_ = try world.AddBody(physics3d.Body3d{
+		bodyType: .Static
+		collider: .Box{ halfExtents: vecmath.Vec3.New(10.0, 0.5, 10.0) }
+		position: vecmath.Vec3.New(0.0, -0.5, 0.0)
+	})
+
+	let boxId = try world.AddBody(physics3d.Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+		position: vecmath.Vec3.New(0.0, 3.0, 0.0)
+		mass: 1.0
+	})
+
+	var step = 0
+	for step < 60 {
+		try world.Step(1.0 / 60.0)
+		step += 1
+	}
+
+	let hit = world.Raycast(
+		vecmath.Ray3.New(vecmath.Vec3.New(0.0, 10.0, 0.0), vecmath.Vec3.New(0.0, -1.0, 0.0)),
+		20.0
+	)
+	_ = boxId
+	_ = hit
+	.Ok(.())
+}
+```
+
+## API Overview
+
+- **Types**: `World3d`, `BodyId3d`, `Body3d`, `BodyType3d`, `Collider3d` (`.Sphere`, `.Box`, `.Capsule`, `.ConvexHull`), `ContactPoint3d`, `ContactManifold3d`, `RaycastHit3d`, `Physics3dOptions`, `Physics3dLimits`, `Physics3dErrorKind`, `Physics3dError`.
+- **Simulation**: `World3d.New`, `AddBody`, `RemoveBody`, `GetBody`, `SetTransform`, `ApplyImpulse`, `ApplyForce`, `WakeBody`, `BodyCount`, `ManifoldCount`, `Step`.
+- **Spatial Queries**: `World3d.Raycast`, `World3d.SweepSphere`, `World3d.OverlapAabb(queryAabb, var out)`.
+
+## Performance Baselines
+
+Measured with `lin bench 0.21.3` (`aarch64-macos`, `samples=5`, `warmup=50ms`, `time=200ms`):
+
+| Benchmark | Median | Variance | Allocs/op |
+| :--- | :---: | :---: | :---: |
+| `BenchBroadphaseBvh200Bodies` | `347.0 us` | `±8.8%` | `0 B / 0` |
+| `BenchGjkEpaConvexPairs500` | `12.5 ms` | `±1.6%` | `3.0 MB / 6993` |
+| `BenchWorldStepStack50Boxes` | `1.8 ms` | `±1.0%` | `40.0 KB / 730` |
+| `BenchRaycastWorld500Rays` | `2.3 ms` | `±0.8%` | `41.6 KB / 1332` |
+
+`BenchBroadphaseBvh200Bodies` achieves `0 B / 0` allocations within the soft target. Reusing EPA polytope and read-only BVH query scratch buffers (zero-alloc narrowphase and raycast paths) is tracked as a future v0.2 optimization target.
+
+## Known Limitations
+
+- Discrete collision detection (DCD) is used per `Step` (with `SweepSphere` available for continuous queries). Continuous collision detection (CCD / TOI) between fast dynamic rigid bodies is not yet built in; clamp velocities or sub-step for thin walls.
+- Static concave triangle meshes (`TriMesh`) and joints (hinge, ball-socket, cone-twist) are planned for a future release.
+- Very tall single-column stacks (20+ layers) may exhibit slight compression at `velocityIterations = 8`; increase iterations or reduce `dtSec` (e.g., `1.0 / 120.0`).
+- `Collider3d` enum variants use Lin struct-variant syntax (`.Sphere{ radius }`, `.Box{ halfExtents }`, `.Capsule{ halfHeight; radius }`, `.ConvexHull{ vertices }`).
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

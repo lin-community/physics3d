@@ -1,0 +1,338 @@
+//! Core rigid-body, collider, contact manifold, and query result types.
+
+import core.math
+import vecmath
+
+/// Generational handle identifying a body in `World3d` (`index < 0` means invalid).
+pub struct BodyId3d {
+	pub index: I32
+	pub generation: U32 = 0u32
+}
+
+def BodyId3d {
+	/// Returns an invalid sentinel `BodyId3d`.
+	@NoGC
+	pub fun Invalid() -> BodyId3d {
+		BodyId3d{ index: -1; generation: 0u32 }
+	}
+
+	/// Returns `true` if `self` refers to a valid slot index (`>= 0`).
+	pub fun IsValid(self) -> Bool {
+		self.index >= 0
+	}
+
+	/// Returns `true` if both slot index and generation match.
+	pub fun Equals(self, other: BodyId3d) -> Bool {
+		self.index == other.index && self.generation == other.generation
+	}
+}
+
+/// Simulation mobility category for a `Body3d`.
+pub enum BodyType3d {
+	Static
+	Kinematic
+	Dynamic
+}
+
+/// Supported 3D convex collision shapes (local origin centered; `Capsule` aligned along `+Y`).
+pub enum Collider3d {
+	Sphere {
+		radius: F64
+	}
+	Box {
+		halfExtents: vecmath.Vec3
+	}
+	Capsule {
+		halfHeight: F64
+		radius: F64
+	}
+	ConvexHull {
+		vertices: List[vecmath.Vec3]
+	}
+}
+
+def Collider3d {
+	/// Validates collider dimensions, vertex count budget, finiteness, and non-coplanarity.
+	pub fun Validate(self, limits: Physics3dLimits) -> Unit ! Physics3dError {
+		match self {
+			.Sphere{ radius } => {
+				if !IsFiniteF64(radius) || !(radius > 0.0) {
+					return .Err(Physics3dError.New(.InvalidCollider, "sphere radius must be finite and > 0"))
+				}
+			}
+			.Box{ halfExtents } => {
+				if !IsFiniteVec3(halfExtents) || !(halfExtents.x > 0.0) ||
+						!(halfExtents.y > 0.0) || !(halfExtents.z > 0.0) {
+					return .Err(Physics3dError.New(.InvalidCollider, "box halfExtents must be finite and > 0"))
+				}
+			}
+			.Capsule{ halfHeight; radius } => {
+				if !IsFiniteF64(halfHeight) || halfHeight < 0.0 || !IsFiniteF64(radius) || !(radius > 0.0) {
+					return .Err(Physics3dError.New(.InvalidCollider, "capsule halfHeight >= 0 and radius > 0 required"))
+				}
+			}
+			.ConvexHull{ vertices } => {
+				let n = vertices.Len()
+				if n < 4 {
+					return .Err(Physics3dError.New(.InvalidCollider, "convex hull requires at least 4 vertices"))
+				}
+				if n > limits.maxHullVertices {
+					return .Err(Physics3dError.New(.LimitExceeded, "convex hull vertex count exceeds maxHullVertices"))
+				}
+				var i: I64 = 0
+				var lo = vertices[0]
+				var hi = vertices[0]
+				for i < n {
+					let v = vertices[i]
+					if !IsFiniteVec3(v) {
+						return .Err(Physics3dError.New(.InvalidCollider, "convex hull vertex must be finite"))
+					}
+					lo = lo.Min(v)
+					hi = hi.Max(v)
+					i += 1
+				}
+				let spanVec = hi.Sub(lo)
+				let maxSpan = math.Max(spanVec.x, math.Max(spanVec.y, spanVec.z))
+				if !(maxSpan > 1e-9) {
+					return .Err(Physics3dError.New(.InvalidCollider, "convex hull is degenerate"))
+				}
+				// Find vertex farthest from v0, farthest from line(v0, v1), farthest from plane(v0, v1, v2).
+				let v0 = vertices[0]
+				var i1: I64 = 1
+				var bestDistSq: F64 = -1.0
+				i = 1
+				for i < n {
+					let dSq = vertices[i].Sub(v0).LenSq()
+					if dSq > bestDistSq {
+						bestDistSq = dSq
+						i1 = i
+					}
+					i += 1
+				}
+				let e1 = vertices[i1].Sub(v0)
+				if !(e1.LenSq() > 1e-18 * maxSpan * maxSpan) {
+					return .Err(Physics3dError.New(.InvalidCollider, "convex hull vertices coincide"))
+				}
+				var i2: I64 = 0
+				var bestAreaSq: F64 = -1.0
+				i = 1
+				for i < n {
+					let cSq = e1.Cross(vertices[i].Sub(v0)).LenSq()
+					if cSq > bestAreaSq {
+						bestAreaSq = cSq
+						i2 = i
+					}
+					i += 1
+				}
+				let faceNormal = e1.Cross(vertices[i2].Sub(v0))
+				let faceLen = faceNormal.Len()
+				if !(faceLen > 1e-12 * maxSpan * maxSpan) {
+					return .Err(Physics3dError.New(.InvalidCollider, "convex hull vertices are collinear"))
+				}
+				let fnUnit = faceNormal.Scale(1.0 / faceLen)
+				var maxPlaneDist: F64 = 0.0
+				i = 0
+				for i < n {
+					let d = math.Abs(vertices[i].Sub(v0).Dot(fnUnit))
+					if d > maxPlaneDist {
+						maxPlaneDist = d
+					}
+					i += 1
+				}
+				if !(maxPlaneDist > 1e-6 * maxSpan) {
+					return .Err(Physics3dError.New(.InvalidCollider, "convex hull vertices are coplanar"))
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Computes the axis-aligned bounding box in collider local space.
+	pub fun ComputeLocalAabb(self) -> vecmath.Aabb3 {
+		match self {
+			.Sphere{ radius } => {
+				let he = vecmath.Vec3.Splat(radius)
+				vecmath.Aabb3.FromCenterHalfExtents(vecmath.Vec3.Zero(), he)
+			}
+			.Box{ halfExtents } => {
+				vecmath.Aabb3.FromCenterHalfExtents(vecmath.Vec3.Zero(), halfExtents)
+			}
+			.Capsule{ halfHeight; radius } => {
+				let he = vecmath.Vec3.New(radius, halfHeight + radius, radius)
+				vecmath.Aabb3.FromCenterHalfExtents(vecmath.Vec3.Zero(), he)
+			}
+			.ConvexHull{ vertices } => {
+				if vertices.Len() == 0 {
+					return vecmath.Aabb3.New(vecmath.Vec3.Zero(), vecmath.Vec3.Zero())
+				}
+				var lo = vertices[0]
+				var hi = vertices[0]
+				var i: I64 = 1
+				for i < vertices.Len() {
+					let v = vertices[i]
+					lo = lo.Min(v)
+					hi = hi.Max(v)
+					i += 1
+				}
+				vecmath.Aabb3{ min: lo; max: hi }
+			}
+		}
+	}
+
+	/// Computes the tight world-space AABB for transform `(position, rotation)`.
+	pub fun ComputeWorldAabb(self, position: vecmath.Vec3, rotation: vecmath.Quat) -> vecmath.Aabb3 {
+		let q = SafeQuatNormalize(rotation)
+		match self {
+			.Sphere{ radius } => {
+				let he = vecmath.Vec3.Splat(radius)
+				vecmath.Aabb3.FromCenterHalfExtents(position, he)
+			}
+			.Box{ halfExtents: he } => {
+				let r = q.ToMat3()
+				let ax = math.Abs(r.m[0]) * he.x + math.Abs(r.m[3]) * he.y + math.Abs(r.m[6]) * he.z
+				let ay = math.Abs(r.m[1]) * he.x + math.Abs(r.m[4]) * he.y + math.Abs(r.m[7]) * he.z
+				let az = math.Abs(r.m[2]) * he.x + math.Abs(r.m[5]) * he.y + math.Abs(r.m[8]) * he.z
+				vecmath.Aabb3.FromCenterHalfExtents(position, vecmath.Vec3.New(ax, ay, az))
+			}
+			.Capsule{ halfHeight; radius } => {
+				let axis = q.RotateVec3(vecmath.Vec3.New(0.0, halfHeight, 0.0))
+				let p0 = position.Sub(axis)
+				let p1 = position.Add(axis)
+				let rVec = vecmath.Vec3.Splat(radius)
+				vecmath.Aabb3{ min: p0.Min(p1).Sub(rVec); max: p0.Max(p1).Add(rVec) }
+			}
+			.ConvexHull{ vertices } => {
+				if vertices.Len() == 0 {
+					return vecmath.Aabb3.New(position, position)
+				}
+				let r = q.ToMat3()
+				let first = r.MulVec3(vertices[0]).Add(position)
+				var lo = first
+				var hi = first
+				var i: I64 = 1
+				for i < vertices.Len() {
+					let w = r.MulVec3(vertices[i]).Add(position)
+					lo = lo.Min(w)
+					hi = hi.Max(w)
+					i += 1
+				}
+				vecmath.Aabb3{ min: lo; max: hi }
+			}
+		}
+	}
+
+	/// Computes the local-space 3x3 inertia tensor for the given positive `mass`.
+	pub fun ComputeLocalInertia(self, mass: F64) -> vecmath.Mat3 {
+		if !(mass > 0.0) || !IsFiniteF64(mass) {
+			return vecmath.Mat3.Zero()
+		}
+		match self {
+			.Sphere{ radius } => ComputeSphereInertia(radius, mass)
+			.Box{ halfExtents } => ComputeBoxInertia(halfExtents, mass)
+			.Capsule{ halfHeight; radius } => ComputeCapsuleInertia(halfHeight, radius, mass)
+			.ConvexHull{ vertices } => ComputeConvexHullInertia(vertices, mass)
+		}
+	}
+
+	/// Returns the point on the collider surface farthest in local direction `dir`.
+	@NoGC
+	pub fun Support(self, dir: vecmath.Vec3) -> vecmath.Vec3 {
+		match self {
+			.Sphere{ radius } => {
+				let d = SafeNormalizeOr(dir, vecmath.Vec3.UnitX())
+				d.Scale(radius)
+			}
+			.Box{ halfExtents: he } => {
+				vecmath.Vec3.New(
+					if dir.x >= 0.0 { he.x } else { -he.x },
+					if dir.y >= 0.0 { he.y } else { -he.y },
+					if dir.z >= 0.0 { he.z } else { -he.z }
+				)
+			}
+			.Capsule{ halfHeight; radius } => {
+				let d = SafeNormalizeOr(dir, vecmath.Vec3.UnitY())
+				let capY = if d.y >= 0.0 { halfHeight } else { -halfHeight }
+				vecmath.Vec3.New(d.x * radius, capY + d.y * radius, d.z * radius)
+			}
+			.ConvexHull{ vertices } => {
+				if vertices.Len() == 0 {
+					return vecmath.Vec3.Zero()
+				}
+				var best = vertices[0]
+				var bestDot = best.Dot(dir)
+				var i: I64 = 1
+				for i < vertices.Len() {
+					let v = vertices[i]
+					let d = v.Dot(dir)
+					if d > bestDot {
+						bestDot = d
+						best = v
+					}
+					i += 1
+				}
+				best
+			}
+		}
+	}
+}
+
+/// Rigid body state stored in `World3d.bodies`.
+pub struct Body3d {
+	pub bodyType: BodyType3d = .Dynamic
+	pub collider: Collider3d = .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+	pub position: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub rotation: vecmath.Quat = vecmath.Quat.Identity()
+	pub linearVelocity: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub angularVelocity: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub force: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub torque: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub mass: F64 = 1.0
+	pub invMass: F64 = 1.0
+	pub localInvInertia: vecmath.Mat3 = vecmath.Mat3.Identity()
+	pub worldInvInertia: vecmath.Mat3 = vecmath.Mat3.Identity()
+	pub restitution: F64 = 0.2
+	pub friction: F64 = 0.5
+	pub linearDamping: F64 = 0.01
+	pub angularDamping: F64 = 0.02
+	pub sleeping: Bool = false
+	pub sleepTimer: F64 = 0.0
+	pub userData: I64 = 0
+	// internal runtime bookkeeping
+	alive: Bool = true
+	generation: U32 = 0u32
+	bvhNode: I32 = -1
+}
+
+/// Single contact point within a `ContactManifold3d`.
+pub struct ContactPoint3d {
+	pub worldPointA: vecmath.Vec3
+	pub worldPointB: vecmath.Vec3
+	pub localPointA: vecmath.Vec3
+	pub localPointB: vecmath.Vec3
+	pub penetration: F64
+	pub normalImpulse: F64
+	pub tangentImpulse1: F64
+	pub tangentImpulse2: F64
+	pub featureId: U64
+}
+
+/// Up-to-4-point persistent contact manifold between two bodies (`normal` points from A to B).
+pub struct ContactManifold3d {
+	pub bodyA: BodyId3d
+	pub bodyB: BodyId3d
+	pub normal: vecmath.Vec3
+	pub pointCount: I32
+	pub points: Array[ContactPoint3d, 4]
+	pub friction: F64
+	pub restitution: F64
+	pub persisting: Bool
+}
+
+/// Result returned by `World3d.Raycast` and `World3d.SweepSphere`.
+pub struct RaycastHit3d {
+	pub hit: Bool
+	pub bodyId: BodyId3d
+	pub distance: F64
+	pub point: vecmath.Vec3
+	pub normal: vecmath.Vec3
+}

@@ -1,0 +1,538 @@
+//! Flat-Arena dynamic AABB tree (SAH insertion + AVL rotations + fat predictive AABBs).
+
+import core.math
+import vecmath
+
+struct BvhNode3d {
+	aabb: vecmath.Aabb3
+	parent: I32
+	left: I32
+	right: I32
+	height: I32
+	bodyIdx: I32
+	nextFree: I32
+}
+
+struct DynamicBvh3d {
+	nodes: List[BvhNode3d]
+	root: I32
+	freeHead: I32
+	nodeCount: I32
+}
+
+@NoGC
+fun BvhEmptyAabb() -> vecmath.Aabb3 {
+	vecmath.Aabb3{ min: vecmath.Vec3.Zero(); max: vecmath.Vec3.Zero() }
+}
+
+@NoGC
+fun BvhIsLeaf(node: BvhNode3d) -> Bool {
+	node.left < 0
+}
+
+@NoGC
+fun ExpandFatAabb(tight: vecmath.Aabb3, displacement: vecmath.Vec3, margin: F64, predictScale: F64) -> vecmath.Aabb3 {
+	var minX = tight.min.x - margin
+	var minY = tight.min.y - margin
+	var minZ = tight.min.z - margin
+	var maxX = tight.max.x + margin
+	var maxY = tight.max.y + margin
+	var maxZ = tight.max.z + margin
+	let dx = displacement.x * predictScale
+	let dy = displacement.y * predictScale
+	let dz = displacement.z * predictScale
+	if dx < 0.0 {
+		minX = minX + dx
+	} else {
+		maxX = maxX + dx
+	}
+	if dy < 0.0 {
+		minY = minY + dy
+	} else {
+		maxY = maxY + dy
+	}
+	if dz < 0.0 {
+		minZ = minZ + dz
+	} else {
+		maxZ = maxZ + dz
+	}
+	vecmath.Aabb3{
+		min: vecmath.Vec3.New(minX, minY, minZ)
+		max: vecmath.Vec3.New(maxX, maxY, maxZ)
+	}
+}
+
+def DynamicBvh3d {
+	fun New() -> DynamicBvh3d {
+		DynamicBvh3d{
+			nodes: []
+			root: -1
+			freeHead: -1
+			nodeCount: 0
+		}
+	}
+
+	fun AllocNode(var self, aabb: vecmath.Aabb3, bodyIdx: I32, height: I32) -> I32 {
+		if self.freeHead >= 0 {
+			let idx = self.freeHead
+			var n = self.nodes[idx as I64]
+			self.freeHead = n.nextFree
+			n.aabb = aabb
+			n.parent = -1
+			n.left = -1
+			n.right = -1
+			n.height = height
+			n.bodyIdx = bodyIdx
+			n.nextFree = -1
+			self.nodes[idx as I64] = n
+			self.nodeCount += 1
+			return idx
+		}
+		let idx = self.nodes.Len() as I32
+		self.nodes.Push(BvhNode3d{
+			aabb: aabb
+			parent: -1
+			left: -1
+			right: -1
+			height: height
+			bodyIdx: bodyIdx
+			nextFree: -1
+		})
+		self.nodeCount += 1
+		idx
+	}
+
+	fun FreeNode(var self, idx: I32) {
+		var n = self.nodes[idx as I64]
+		n.parent = -1
+		n.left = -1
+		n.right = -1
+		n.height = -1
+		n.bodyIdx = -1
+		n.nextFree = self.freeHead
+		self.nodes[idx as I64] = n
+		self.freeHead = idx
+		self.nodeCount -= 1
+	}
+
+	fun InsertLeaf(var self, leafIdx: I32) {
+		let leafAabb = self.nodes[leafIdx as I64].aabb
+		if self.root < 0 {
+			self.root = leafIdx
+			var leafNode = self.nodes[leafIdx as I64]
+			leafNode.parent = -1
+			self.nodes[leafIdx as I64] = leafNode
+			return
+		}
+
+		// SAH descent picking the sibling minimizing total surface area increase.
+		var cur = self.root
+		for !BvhIsLeaf(self.nodes[cur as I64]) {
+			let curNode = self.nodes[cur as I64]
+			let leftIdx = curNode.left
+			let rightIdx = curNode.right
+			let area = curNode.aabb.SurfaceArea()
+			let combinedAabb = curNode.aabb.Union(leafAabb)
+			let combinedArea = combinedAabb.SurfaceArea()
+			let cost = 2.0 * combinedArea
+			let inheritanceCost = 2.0 * (combinedArea - area)
+
+			let leftNode = self.nodes[leftIdx as I64]
+			let leftCost = if BvhIsLeaf(leftNode) {
+				leafAabb.Union(leftNode.aabb).SurfaceArea() + inheritanceCost
+			} else {
+				let oldArea = leftNode.aabb.SurfaceArea()
+				let newArea = leafAabb.Union(leftNode.aabb).SurfaceArea()
+				newArea - oldArea + inheritanceCost
+			}
+
+			let rightNode = self.nodes[rightIdx as I64]
+			let rightCost = if BvhIsLeaf(rightNode) {
+				leafAabb.Union(rightNode.aabb).SurfaceArea() + inheritanceCost
+			} else {
+				let oldArea = rightNode.aabb.SurfaceArea()
+				let newArea = leafAabb.Union(rightNode.aabb).SurfaceArea()
+				newArea - oldArea + inheritanceCost
+			}
+
+			if cost < leftCost && cost < rightCost {
+				break
+			}
+			cur = if leftCost < rightCost {
+				leftIdx
+			} else {
+				rightIdx
+			}
+		}
+
+		let siblingIdx = cur
+		let oldParent = self.nodes[siblingIdx as I64].parent
+		let siblingAabb = self.nodes[siblingIdx as I64].aabb
+		let newParent = self.AllocNode(leafAabb.Union(siblingAabb), -1, self.nodes[siblingIdx as I64].height + 1)
+		var np = self.nodes[newParent as I64]
+		np.parent = oldParent
+		np.left = siblingIdx
+		np.right = leafIdx
+		self.nodes[newParent as I64] = np
+
+		var sib = self.nodes[siblingIdx as I64]
+		sib.parent = newParent
+		self.nodes[siblingIdx as I64] = sib
+
+		var lf = self.nodes[leafIdx as I64]
+		lf.parent = newParent
+		self.nodes[leafIdx as I64] = lf
+
+		if oldParent >= 0 {
+			var op = self.nodes[oldParent as I64]
+			if op.left == siblingIdx {
+				op.left = newParent
+			} else {
+				op.right = newParent
+			}
+			self.nodes[oldParent as I64] = op
+		} else {
+			self.root = newParent
+		}
+
+		self.RefitUpwards(newParent)
+	}
+
+	fun RemoveLeaf(var self, leafIdx: I32) {
+		if leafIdx == self.root {
+			self.root = -1
+			return
+		}
+		let parentIdx = self.nodes[leafIdx as I64].parent
+		let grandParentIdx = self.nodes[parentIdx as I64].parent
+		let pNode = self.nodes[parentIdx as I64]
+		let siblingIdx = if pNode.left == leafIdx {
+			pNode.right
+		} else {
+			pNode.left
+		}
+
+		if grandParentIdx >= 0 {
+			var gp = self.nodes[grandParentIdx as I64]
+			if gp.left == parentIdx {
+				gp.left = siblingIdx
+			} else {
+				gp.right = siblingIdx
+			}
+			self.nodes[grandParentIdx as I64] = gp
+			var sib = self.nodes[siblingIdx as I64]
+			sib.parent = grandParentIdx
+			self.nodes[siblingIdx as I64] = sib
+			self.FreeNode(parentIdx)
+			self.RefitUpwards(grandParentIdx)
+		} else {
+			self.root = siblingIdx
+			var sib = self.nodes[siblingIdx as I64]
+			sib.parent = -1
+			self.nodes[siblingIdx as I64] = sib
+			self.FreeNode(parentIdx)
+		}
+	}
+
+	fun Balance(var self, iA: I32) -> I32 {
+		let nodeA = self.nodes[iA as I64]
+		if BvhIsLeaf(nodeA) || nodeA.height < 2 {
+			return iA
+		}
+		let iB = nodeA.left
+		let iC = nodeA.right
+		let nodeB = self.nodes[iB as I64]
+		let nodeC = self.nodes[iC as I64]
+		let balance = nodeC.height - nodeB.height
+
+		// Rotate C up
+		if balance > 1 {
+			let iF = nodeC.left
+			let iG = nodeC.right
+			let nodeF = self.nodes[iF as I64]
+			let nodeG = self.nodes[iG as I64]
+			var cMut = nodeC
+			var aMut = nodeA
+			cMut.left = iA
+			cMut.parent = nodeA.parent
+			aMut.parent = iC
+			if cMut.parent >= 0 {
+				var pMut = self.nodes[cMut.parent as I64]
+				if pMut.left == iA {
+					pMut.left = iC
+				} else {
+					pMut.right = iC
+				}
+				self.nodes[cMut.parent as I64] = pMut
+			} else {
+				self.root = iC
+			}
+			if nodeF.height > nodeG.height {
+				cMut.right = iF
+				aMut.right = iG
+				var gMut = nodeG
+				gMut.parent = iA
+				self.nodes[iG as I64] = gMut
+				aMut.aabb = nodeB.aabb.Union(nodeG.aabb)
+				cMut.aabb = aMut.aabb.Union(nodeF.aabb)
+				aMut.height = 1 + (if nodeB.height > nodeG.height {
+					nodeB.height
+				} else {
+					nodeG.height
+				})
+				cMut.height = 1 + (if aMut.height > nodeF.height {
+					aMut.height
+				} else {
+					nodeF.height
+				})
+			} else {
+				cMut.right = iG
+				aMut.right = iF
+				var fMut = nodeF
+				fMut.parent = iA
+				self.nodes[iF as I64] = fMut
+				aMut.aabb = nodeB.aabb.Union(nodeF.aabb)
+				cMut.aabb = aMut.aabb.Union(nodeG.aabb)
+				aMut.height = 1 + (if nodeB.height > nodeF.height {
+					nodeB.height
+				} else {
+					nodeF.height
+				})
+				cMut.height = 1 + (if aMut.height > nodeG.height {
+					aMut.height
+				} else {
+					nodeG.height
+				})
+			}
+			self.nodes[iA as I64] = aMut
+			self.nodes[iC as I64] = cMut
+			return iC
+		}
+
+		// Rotate B up
+		if balance < -1 {
+			let iD = nodeB.left
+			let iE = nodeB.right
+			let nodeD = self.nodes[iD as I64]
+			let nodeE = self.nodes[iE as I64]
+			var bMut = nodeB
+			var aMut = nodeA
+			bMut.left = iA
+			bMut.parent = nodeA.parent
+			aMut.parent = iB
+			if bMut.parent >= 0 {
+				var pMut = self.nodes[bMut.parent as I64]
+				if pMut.left == iA {
+					pMut.left = iB
+				} else {
+					pMut.right = iB
+				}
+				self.nodes[bMut.parent as I64] = pMut
+			} else {
+				self.root = iB
+			}
+			if nodeD.height > nodeE.height {
+				bMut.right = iD
+				aMut.left = iE
+				var eMut = nodeE
+				eMut.parent = iA
+				self.nodes[iE as I64] = eMut
+				aMut.aabb = nodeC.aabb.Union(nodeE.aabb)
+				bMut.aabb = aMut.aabb.Union(nodeD.aabb)
+				aMut.height = 1 + (if nodeC.height > nodeE.height {
+					nodeC.height
+				} else {
+					nodeE.height
+				})
+				bMut.height = 1 + (if aMut.height > nodeD.height {
+					aMut.height
+				} else {
+					nodeD.height
+				})
+			} else {
+				bMut.right = iE
+				aMut.left = iD
+				var dMut = nodeD
+				dMut.parent = iA
+				self.nodes[iD as I64] = dMut
+				aMut.aabb = nodeC.aabb.Union(nodeD.aabb)
+				bMut.aabb = aMut.aabb.Union(nodeE.aabb)
+				aMut.height = 1 + (if nodeC.height > nodeD.height {
+					nodeC.height
+				} else {
+					nodeD.height
+				})
+				bMut.height = 1 + (if aMut.height > nodeE.height {
+					aMut.height
+				} else {
+					nodeE.height
+				})
+			}
+			self.nodes[iA as I64] = aMut
+			self.nodes[iB as I64] = bMut
+			return iB
+		}
+
+		iA
+	}
+
+	fun RefitUpwards(var self, startIdx: I32) {
+		var idx = startIdx
+		for idx >= 0 {
+			idx = self.Balance(idx)
+			var n = self.nodes[idx as I64]
+			let left = self.nodes[n.left as I64]
+			let right = self.nodes[n.right as I64]
+			n.height = 1 + (if left.height > right.height {
+				left.height
+			} else {
+				right.height
+			})
+			n.aabb = left.aabb.Union(right.aabb)
+			self.nodes[idx as I64] = n
+			idx = n.parent
+		}
+	}
+
+	fun Insert(var self, bodyIdx: I32, tightAabb: vecmath.Aabb3, fatMargin: F64) -> I32 {
+		let fat = tightAabb.Expand(fatMargin)
+		let leaf = self.AllocNode(fat, bodyIdx, 0)
+		self.InsertLeaf(leaf)
+		leaf
+	}
+
+	fun Remove(var self, leafIdx: I32) {
+		if leafIdx < 0 || leafIdx as I64 >= self.nodes.Len() {
+			return
+		}
+		self.RemoveLeaf(leafIdx)
+		self.FreeNode(leafIdx)
+	}
+
+	/// Updates a body's leaf AABB if `tightAabb` escaped the current fat AABB.
+	fun Update(
+		var self,
+		leafIdx: I32,
+		tightAabb: vecmath.Aabb3,
+		displacement: vecmath.Vec3,
+		fatMargin: F64,
+		predictScale: F64
+	) -> Bool {
+		if leafIdx < 0 || leafIdx as I64 >= self.nodes.Len() {
+			return false
+		}
+		if self.nodes[leafIdx as I64].aabb.ContainsAabb(tightAabb) {
+			return false
+		}
+		self.RemoveLeaf(leafIdx)
+		let fat = ExpandFatAabb(tightAabb, displacement, fatMargin, predictScale)
+		var lf = self.nodes[leafIdx as I64]
+		lf.aabb = fat
+		lf.height = 0
+		self.nodes[leafIdx as I64] = lf
+		self.InsertLeaf(leafIdx)
+		true
+	}
+
+	/// Read-only AABB overlap traversal (safe for concurrent `--race` callers).
+	fun QueryAabb(self, query: vecmath.Aabb3, var out: List[I32], maxResults: I64) -> I64 {
+		if self.root < 0 || maxResults <= 0 {
+			return 0
+		}
+		let stack: List[I32] = []
+		stack.Push(self.root)
+		var count: I64 = 0
+		for stack.Len() > 0 {
+			let idx = match stack.Pop() {
+				.Some(v) => v
+				.None => break
+			}
+			let node = self.nodes[idx as I64]
+			if !node.aabb.Intersects(query) {
+				continue
+			}
+			if BvhIsLeaf(node) {
+				out.Push(node.bodyIdx)
+				count += 1
+				if count >= maxResults {
+					return count
+				}
+			} else {
+				stack.Push(node.left)
+				stack.Push(node.right)
+			}
+		}
+		count
+	}
+
+	/// Collects deduplicated candidate body pairs overlapping in fat AABBs, sorted deterministically.
+	fun CollectPairs(
+		self,
+		bodies: List[Body3d],
+		var pairs: List[U64],
+		var stack: List[I32],
+		maxPairs: I64
+	) -> Unit ! Physics3dError {
+		pairs.Clear()
+		if self.root < 0 {
+			return .Ok(.())
+		}
+		let bodyLen = bodies.Len()
+		var i: I64 = 0
+		for i < bodyLen {
+			let b = bodies[i]
+			if !b.alive || b.bvhNode < 0 {
+				i += 1
+				continue
+			}
+			// Only query from awake non-static bodies or check all pairs where other > i
+			let bIsStatic = match b.bodyType {
+				.Static => true
+				_ => false
+			}
+			let qAabb = self.nodes[b.bvhNode as I64].aabb
+			stack.Clear()
+			stack.Push(self.root)
+			for stack.Len() > 0 {
+				let idx = match stack.Pop() {
+					.Some(v) => v
+					.None => break
+				}
+				let node = self.nodes[idx as I64]
+				if !node.aabb.Intersects(qAabb) {
+					continue
+				}
+				if BvhIsLeaf(node) {
+					let otherIdx = node.bodyIdx as I64
+					if otherIdx <= i {
+						continue
+					}
+					let ob = bodies[otherIdx]
+					if !ob.alive {
+						continue
+					}
+					let oIsStatic = match ob.bodyType {
+						.Static => true
+						_ => false
+					}
+					if bIsStatic && oIsStatic {
+						continue
+					}
+					if (bIsStatic || b.sleeping) && (oIsStatic || ob.sleeping) {
+						continue
+					}
+					if pairs.Len() >= maxPairs {
+						return .Err(Physics3dError.New(.LimitExceeded, "broadphase pair count exceeds maxPairs"))
+					}
+					pairs.Push(PackPairKey(i as I32, otherIdx as I32))
+				} else {
+					stack.Push(node.left)
+					stack.Push(node.right)
+				}
+			}
+			i += 1
+		}
+		SortPairsDeterministic(var pairs)
+		.Ok(.())
+	}
+}

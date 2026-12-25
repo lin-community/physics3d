@@ -1,0 +1,222 @@
+//! `@NoGC` Baumgarte pseudo-position solver using `fixed` raw SoA pointers.
+
+import vecmath
+
+def SolverWorkspace {
+	/// `@NoGC` Baumgarte pseudo-position solver eliminating overlap without adding restitution energy.
+	@NoGC
+	fun SolvePositionSoa(var self, positionIterations: I64, beta: F64, slop: F64, maxCorrection: F64) {
+		let cCount = self.cBodyA.Len()
+		let bCount = self.bInvMass.Len()
+		if cCount <= 0 || bCount <= 0 || positionIterations <= 0 || beta <= 0.0 {
+			return
+		}
+		var bi: I64 = 0
+		for bi < bCount {
+			self.bDPx[bi] = 0.0
+			self.bDPy[bi] = 0.0
+			self.bDPz[bi] = 0.0
+			self.bDAx[bi] = 0.0
+			self.bDAy[bi] = 0.0
+			self.bDAz[bi] = 0.0
+			bi += 1
+		}
+
+		fixed (self.bDPx, self.bDPy, self.bDPz, self.bDAx, self.bDAy, self.bDAz, self.bInvMass, self.bInvI, self.cBodyA, self.cBodyB, self.cNx, self.cNy, self.cNz, self.cRAx, self.cRAy, self.cRAz, self.cRBx, self.cRBy, self.cRBz, self.cEffN, self.cPen) {
+			// SAFETY: Buffers pinned by `fixed`; contact and body indices bounded by cCount/bCount.
+			unsafe {
+				let pDPx = self.bDPx.AsPtr()
+				let pDPy = self.bDPy.AsPtr()
+				let pDPz = self.bDPz.AsPtr()
+				let pDAx = self.bDAx.AsPtr()
+				let pDAy = self.bDAy.AsPtr()
+				let pDAz = self.bDAz.AsPtr()
+				let pInvM = self.bInvMass.AsPtr()
+				let pInvI = self.bInvI.AsPtr()
+				let pA = self.cBodyA.AsPtr()
+				let pB = self.cBodyB.AsPtr()
+				let pNx = self.cNx.AsPtr()
+				let pNy = self.cNy.AsPtr()
+				let pNz = self.cNz.AsPtr()
+				let pRAx = self.cRAx.AsPtr()
+				let pRAy = self.cRAy.AsPtr()
+				let pRAz = self.cRAz.AsPtr()
+				let pRBx = self.cRBx.AsPtr()
+				let pRBy = self.cRBy.AsPtr()
+				let pRBz = self.cRBz.AsPtr()
+				let pEffN = self.cEffN.AsPtr()
+				let pPen = self.cPen.AsPtr()
+
+				var iter: I64 = 0
+				for iter < positionIterations {
+					var ci: I64 = 0
+					for ci < cCount {
+						let ia = *(pA + ci) as I64
+						let ib = *(pB + ci) as I64
+						let nx = *(pNx + ci)
+						let ny = *(pNy + ci)
+						let nz = *(pNz + ci)
+						let rAx = *(pRAx + ci)
+						let rAy = *(pRAy + ci)
+						let rAz = *(pRAz + ci)
+						let rBx = *(pRBx + ci)
+						let rBy = *(pRBy + ci)
+						let rBz = *(pRBz + ci)
+
+						let sepX = *(pDPx + ib) + *(pDAy + ib) * rBz - *(pDAz + ib) * rBy - (*(pDPx + ia) + *(pDAy + ia) * rAz - *(pDAz + ia) * rAy)
+						let sepY = *(pDPy + ib) + *(pDAz + ib) * rBx - *(pDAx + ib) * rBz - (*(pDPy + ia) + *(pDAz + ia) * rAx - *(pDAx + ia) * rAz)
+						let sepZ = *(pDPz + ib) + *(pDAx + ib) * rBy - *(pDAy + ib) * rBx - (*(pDPz + ia) + *(pDAx + ia) * rAy - *(pDAy + ia) * rAx)
+
+						let curPen = *(pPen + ci) - (sepX * nx + sepY * ny + sepZ * nz)
+						if curPen > slop {
+							var corr = (curPen - slop) * beta
+							if corr > maxCorrection {
+								corr = maxCorrection
+							}
+							let lambda = corr * *(pEffN + ci)
+							if lambda > 0.0 {
+								let ix = nx * lambda
+								let iy = ny * lambda
+								let iz = nz * lambda
+								ApplyImpulsePtr(
+									pDPx,
+									pDPy,
+									pDPz,
+									pDAx,
+									pDAy,
+									pDAz,
+									pInvM,
+									pInvI,
+									ia,
+									-ix,
+									-iy,
+									-iz,
+									rAx,
+									rAy,
+									rAz
+								)
+								ApplyImpulsePtr(
+									pDPx,
+									pDPy,
+									pDPz,
+									pDAx,
+									pDAy,
+									pDAz,
+									pInvM,
+									pInvI,
+									ib,
+									ix,
+									iy,
+									iz,
+									rBx,
+									rBy,
+									rBz
+								)
+							}
+						}
+						ci += 1
+					}
+					iter += 1
+				}
+			}
+		}
+	}
+
+	/// Applies solved positional deltas to awake dynamic body transforms.
+	fun ApplyPositionCorrections(self, var bodies: List[Body3d]) {
+		var bi: I64 = 0
+		for bi < bodies.Len() {
+			var b = bodies[bi]
+			if b.alive && IsDynamicBody(b) && !b.sleeping {
+				let dpx = self.bDPx[bi]
+				let dpy = self.bDPy[bi]
+				let dpz = self.bDPz[bi]
+				if dpx != 0.0 || dpy != 0.0 || dpz != 0.0 {
+					b.position = vecmath.Vec3.New(b.position.x + dpx, b.position.y + dpy, b.position.z + dpz)
+				}
+				let dax = self.bDAx[bi]
+				let day = self.bDAy[bi]
+				let daz = self.bDAz[bi]
+				if dax != 0.0 || day != 0.0 || daz != 0.0 {
+					let omega = vecmath.Quat.New(dax, day, daz, 0.0)
+					let dq = omega.Mul(b.rotation)
+					b.rotation = SafeQuatNormalize(vecmath.Quat.New(
+						b.rotation.x + 0.5 * dq.x,
+						b.rotation.y + 0.5 * dq.y,
+						b.rotation.z + 0.5 * dq.z,
+						b.rotation.w + 0.5 * dq.w
+					))
+					b.worldInvInertia = ComputeWorldInvInertia(b.localInvInertia, b.rotation)
+				}
+				bodies[bi] = b
+			}
+			bi += 1
+		}
+	}
+}
+
+@NoGC
+fun ComputeEffMass(
+	invMA: F64,
+	invMB: F64,
+	invIA: vecmath.Mat3,
+	invIB: vecmath.Mat3,
+	rA: vecmath.Vec3,
+	rB: vecmath.Vec3,
+	dir: vecmath.Vec3
+) -> F64 {
+	let rAxD = rA.Cross(dir)
+	let rBxD = rB.Cross(dir)
+	let angA = rAxD.Dot(invIA.MulVec3(rAxD))
+	let angB = rBxD.Dot(invIB.MulVec3(rBxD))
+	let denom = invMA + invMB + angA + angB
+	if denom > 1e-12 { 1.0 / denom } else { 0.0 }
+}
+
+/// Applies impulse `(ix, iy, iz)` at lever arm `(rx, ry, rz)` to body `i` via raw SoA pointers.
+@NoGC
+unsafe fun ApplyImpulsePtr(
+	pVx: *F64,
+	pVy: *F64,
+	pVz: *F64,
+	pWx: *F64,
+	pWy: *F64,
+	pWz: *F64,
+	pInvM: *F64,
+	pInvI: *F64,
+	i: I64,
+	ix: F64,
+	iy: F64,
+	iz: F64,
+	rx: F64,
+	ry: F64,
+	rz: F64
+) {
+	// SAFETY: Caller guarantees `i` is in [0, bCount) and all pointers reference `fixed` SoA lists.
+	unsafe {
+		let invM = *(pInvM + i)
+		if invM <= 0.0 {
+			return
+		}
+		*(pVx + i) = *(pVx + i) + ix * invM
+		*(pVy + i) = *(pVy + i) + iy * invM
+		*(pVz + i) = *(pVz + i) + iz * invM
+
+		let tx = ry * iz - rz * iy
+		let ty = rz * ix - rx * iz
+		let tz = rx * iy - ry * ix
+		let base = i * 9
+		let m0 = *(pInvI + base + 0)
+		let m1 = *(pInvI + base + 1)
+		let m2 = *(pInvI + base + 2)
+		let m3 = *(pInvI + base + 3)
+		let m4 = *(pInvI + base + 4)
+		let m5 = *(pInvI + base + 5)
+		let m6 = *(pInvI + base + 6)
+		let m7 = *(pInvI + base + 7)
+		let m8 = *(pInvI + base + 8)
+		*(pWx + i) = *(pWx + i) + (m0 * tx + m3 * ty + m6 * tz)
+		*(pWy + i) = *(pWy + i) + (m1 * tx + m4 * ty + m7 * tz)
+		*(pWz + i) = *(pWz + i) + (m2 * tx + m5 * ty + m8 * tz)
+	}
+}

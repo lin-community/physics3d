@@ -1,0 +1,465 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import vecmath
+
+fun MustWorld(opts: Physics3dOptions) -> World3d {
+	match World3d.New(opts) {
+		.Ok(w) => w
+		.Err(e) => panic ("World3d.New failed: " + e.ToString())
+	}
+}
+
+fun MustAdd(var w: World3d, b: Body3d) -> BodyId3d {
+	match w.AddBody(b) {
+		.Ok(id) => id
+		.Err(e) => panic ("AddBody failed: " + e.ToString())
+	}
+}
+
+fun MustStep(var w: World3d, dt: F64) {
+	match w.Step(dt) {
+		.Ok(_) => {}
+		.Err(e) => panic ("Step failed: " + e.ToString())
+	}
+}
+
+fun MustGet(w: World3d, id: BodyId3d) -> Body3d {
+	match w.GetBody(id) {
+		.Some(b) => b
+		.None => panic "GetBody returned None"
+	}
+}
+
+fun MakeCubeHull(half: F64) -> List[vecmath.Vec3] {
+	[
+		vecmath.Vec3.New(-half, -half, -half),
+		vecmath.Vec3.New(half, -half, -half),
+		vecmath.Vec3.New(half, half, -half),
+		vecmath.Vec3.New(-half, half, -half),
+		vecmath.Vec3.New(-half, -half, half),
+		vecmath.Vec3.New(half, -half, half),
+		vecmath.Vec3.New(half, half, half),
+		vecmath.Vec3.New(-half, half, half)
+	]
+}
+
+@Test
+fun TestFreeFallAnalytical(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	var w = MustWorld(opts)
+
+	let y0: F64 = 20.0
+	let id = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.New(0.0, y0, 0.0)
+		mass: 2.0
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+
+	let dt: F64 = 1.0 / 120.0
+	let steps: I64 = 120
+	var s: I64 = 0
+	for s < steps {
+		MustStep(var w, dt)
+		s += 1
+	}
+
+	let b = MustGet(w, id)
+	let tSec = dt * steps as F64
+	let expectedY = y0 + 0.5 * opts.gravity.y * tSec * tSec
+	let expectedVy = opts.gravity.y * tSec
+	t.Assert(math.Abs(b.position.y - expectedY) < 0.05)
+	t.Assert(math.Abs(b.linearVelocity.y - expectedVy) < 1e-6)
+}
+
+@Test
+fun TestElasticCollisionMomentumAndEnergy(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.gravity = vecmath.Vec3.Zero()
+	opts.enableSleeping = false
+	opts.velocityIterations = 12
+	var w = MustWorld(opts)
+
+	let m1: F64 = 2.0
+	let m2: F64 = 3.0
+	let idA = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.New(-1.2, 0.0, 0.0)
+		linearVelocity: vecmath.Vec3.New(4.0, 0.0, 0.0)
+		mass: m1
+		restitution: 1.0
+		friction: 0.0
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+	let idB = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.New(1.2, 0.0, 0.0)
+		linearVelocity: vecmath.Vec3.New(-2.0, 0.0, 0.0)
+		mass: m2
+		restitution: 1.0
+		friction: 0.0
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+
+	let p0 = m1 * 4.0 + m2 * -2.0
+	let ke0 = 0.5 * m1 * 16.0 + 0.5 * m2 * 4.0
+
+	var s: I64 = 0
+	for s < 60 {
+		MustStep(var w, 1.0 / 120.0)
+		s += 1
+	}
+
+	let bA = MustGet(w, idA)
+	let bB = MustGet(w, idB)
+	t.Assert(bA.linearVelocity.x < 0.0)
+	t.Assert(bB.linearVelocity.x > 0.0)
+
+	let p1 = m1 * bA.linearVelocity.x + m2 * bB.linearVelocity.x
+	let ke1 = 0.5 * m1 * bA.linearVelocity.LenSq() + 0.5 * m2 * bB.linearVelocity.LenSq()
+	t.Assert(math.Abs(p1 - p0) < 0.05)
+	t.Assert(math.Abs(ke1 - ke0) / ke0 < 0.02)
+}
+
+@Test
+fun TestFiveBoxStackStabilityAndSleep(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.velocityIterations = 12
+	opts.positionIterations = 4
+	opts.sleepLinearThreshold = 0.1
+	opts.sleepAngularThreshold = 0.1
+	opts.sleepTimeThreshold = 0.5
+	var w = MustWorld(opts)
+
+	_ = MustAdd(var w, Body3d{
+		bodyType: .Static
+		collider: .Box{ halfExtents: vecmath.Vec3.New(10.0, 0.5, 10.0) }
+		position: vecmath.Vec3.New(0.0, -0.5, 0.0)
+		restitution: 0.0
+		friction: 0.7
+	})
+
+	let ids: List[BodyId3d] = []
+	var k: I64 = 0
+	for k < 5 {
+		let id = MustAdd(var w, Body3d{
+			bodyType: .Dynamic
+			collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+			position: vecmath.Vec3.New(0.0, 0.5 + k as F64 * 1.0, 0.0)
+			mass: 1.0
+			restitution: 0.0
+			friction: 0.7
+			linearDamping: 0.02
+			angularDamping: 0.05
+		})
+		ids.Push(id)
+		k += 1
+	}
+
+	var foundFourPt = false
+	var s: I64 = 0
+	for s < 300 {
+		MustStep(var w, 1.0 / 60.0)
+		if !foundFourPt {
+			var mi: I64 = 0
+			for mi < w.manifolds.Len() {
+				if w.manifolds[mi].pointCount == 4 {
+					foundFourPt = true
+					break
+				}
+				mi += 1
+			}
+		}
+		s += 1
+	}
+
+	var allSleeping = true
+	var idx: I64 = 0
+	for idx < 5 {
+		let b = MustGet(w, ids[idx])
+		let expectedY = 0.5 + idx as F64 * 1.0
+		if math.Abs(b.position.x) >= 0.25 || math.Abs(b.position.z) >= 0.25 ||
+				b.position.y <= expectedY - 0.15 || b.position.y >= expectedY + 0.15 {
+			t.Fail("box " + idx.ToString() + " pos=(" + b.position.x.ToString() + "," +
+				b.position.y.ToString() + "," + b.position.z.ToString() + ") expY=" +
+				expectedY.ToString())
+			return
+		}
+		if !b.sleeping {
+			allSleeping = false
+		}
+		idx += 1
+	}
+	if !allSleeping {
+		t.Fail("stack not all sleeping; manifolds=" + w.ManifoldCount().ToString())
+		return
+	}
+	if !foundFourPt {
+		t.Fail("no 4-point manifold found during settling")
+		return
+	}
+}
+
+@Test
+fun TestSlopeCoulombFriction(t: ^testing.Test) {
+	// Case 1: tan(15 deg) ~= 0.268 < mu (0.6) -> box holds still
+	let angleHold = 15.0 * vecmath.DEG_TO_RAD
+	let qHold = vecmath.Quat.FromAxisAngle(vecmath.Vec3.UnitZ(), angleHold)
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	opts.velocityIterations = 12
+	var wHold = MustWorld(opts)
+	_ = MustAdd(var wHold, Body3d{
+		bodyType: .Static
+		collider: .Box{ halfExtents: vecmath.Vec3.New(12.0, 0.5, 4.0) }
+		position: vecmath.Vec3.Zero()
+		rotation: qHold
+		restitution: 0.0
+		friction: 0.6
+	})
+	let upHold = qHold.RotateVec3(vecmath.Vec3.UnitY())
+	let startHold = upHold.Scale(0.9)
+	let boxHold = MustAdd(var wHold, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.4, 0.4, 0.4) }
+		position: startHold
+		rotation: qHold
+		mass: 1.0
+		restitution: 0.0
+		friction: 0.6
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+	var s: I64 = 0
+	for s < 120 {
+		MustStep(var wHold, 1.0 / 60.0)
+		s += 1
+	}
+	let bHold = MustGet(wHold, boxHold)
+	t.Assert(bHold.position.Sub(startHold).Len() < 0.25)
+
+	// Case 2: tan(35 deg) ~= 0.700 > mu (0.15) -> box accelerates down slope (-X)
+	let angleSlide = 35.0 * vecmath.DEG_TO_RAD
+	let qSlide = vecmath.Quat.FromAxisAngle(vecmath.Vec3.UnitZ(), angleSlide)
+	var wSlide = MustWorld(opts)
+	_ = MustAdd(var wSlide, Body3d{
+		bodyType: .Static
+		collider: .Box{ halfExtents: vecmath.Vec3.New(12.0, 0.5, 4.0) }
+		position: vecmath.Vec3.Zero()
+		rotation: qSlide
+		restitution: 0.0
+		friction: 0.15
+	})
+	let upSlide = qSlide.RotateVec3(vecmath.Vec3.UnitY())
+	let startSlide = upSlide.Scale(0.9)
+	let boxSlide = MustAdd(var wSlide, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.4, 0.4, 0.4) }
+		position: startSlide
+		rotation: qSlide
+		mass: 1.0
+		restitution: 0.0
+		friction: 0.15
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+	s = 0
+	for s < 90 {
+		MustStep(var wSlide, 1.0 / 60.0)
+		s += 1
+	}
+	let bSlide = MustGet(wSlide, boxSlide)
+	t.Assert(bSlide.position.x < startSlide.x - 1.5)
+	t.Assert(bSlide.linearVelocity.x < -1.0)
+}
+
+@Test
+fun TestIslandWakePropagation(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.sleepTimeThreshold = 0.2
+	opts.sleepLinearThreshold = 0.15
+	opts.sleepAngularThreshold = 0.15
+	var w = MustWorld(opts)
+
+	_ = MustAdd(var w, Body3d{
+		bodyType: .Static
+		collider: .Box{ halfExtents: vecmath.Vec3.New(10.0, 0.5, 10.0) }
+		position: vecmath.Vec3.New(0.0, -0.5, 0.0)
+		restitution: 0.0
+		friction: 0.6
+	})
+
+	let bottom = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+		position: vecmath.Vec3.New(0.0, 0.5, 0.0)
+		sleeping: true
+		mass: 1.0
+	})
+	let top = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+		position: vecmath.Vec3.New(0.0, 1.49, 0.0)
+		sleeping: true
+		mass: 1.0
+	})
+
+	// Launch a fast projectile into the bottom box
+	let _proj = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.4 }
+		position: vecmath.Vec3.New(-3.0, 0.5, 0.0)
+		linearVelocity: vecmath.Vec3.New(15.0, 0.0, 0.0)
+		mass: 3.0
+		restitution: 0.5
+		linearDamping: 0.0
+	})
+
+	var s: I64 = 0
+	for s < 30 {
+		MustStep(var w, 1.0 / 60.0)
+		s += 1
+	}
+
+	let bBottom = MustGet(w, bottom)
+	let bTop = MustGet(w, top)
+	t.Assert(!bBottom.sleeping)
+	t.Assert(!bTop.sleeping)
+	t.Assert(bBottom.position.x > 0.2)
+}
+
+@Test
+fun TestSpatialQueriesAndHull(t: ^testing.Test) {
+	var w = MustWorld(Physics3dOptions.Default())
+
+	let sph = MustAdd(var w, Body3d{
+		bodyType: .Static
+		collider: .Sphere{ radius: 1.0 }
+		position: vecmath.Vec3.New(0.0, 0.0, 0.0)
+	})
+	let boxId = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(1.0, 1.0, 1.0) }
+		position: vecmath.Vec3.New(5.0, 0.0, 0.0)
+		rotation: vecmath.Quat.FromAxisAngle(vecmath.Vec3.UnitY(), vecmath.PI * 0.25)
+	})
+	let capId = MustAdd(var w, Body3d{
+		bodyType: .Static
+		collider: .Capsule{ halfHeight: 1.0; radius: 0.5 }
+		position: vecmath.Vec3.New(10.0, 0.0, 0.0)
+	})
+	let hullId = MustAdd(var w, Body3d{
+		bodyType: .Static
+		collider: .ConvexHull{ vertices: MakeCubeHull(0.8) }
+		position: vecmath.Vec3.New(15.0, 0.0, 0.0)
+	})
+
+	// Raycast hits sphere
+	let h1 = w.Raycast(vecmath.Ray3.New(vecmath.Vec3.New(-5.0, 0.0, 0.0), vecmath.Vec3.UnitX()), 20.0)
+	t.Assert(h1.hit)
+	t.Assert(h1.bodyId.Equals(sph))
+	t.Assert(math.Abs(h1.distance - 4.0) < 1e-6)
+	t.Assert(h1.normal.x < -0.99)
+
+	// Raycast starting inside sphere returns distance 0
+	let hIn = w.Raycast(vecmath.Ray3.New(vecmath.Vec3.New(0.0, 0.0, 0.0), vecmath.Vec3.UnitX()), 10.0)
+	t.Assert(hIn.hit)
+	t.Equal(hIn.distance, 0.0)
+
+	// Raycast hits capsule
+	let hCap = w.Raycast(vecmath.Ray3.New(vecmath.Vec3.New(10.0, 0.0, -5.0), vecmath.Vec3.UnitZ()), 10.0)
+	t.Assert(hCap.hit)
+	t.Assert(hCap.bodyId.Equals(capId))
+	t.Assert(math.Abs(hCap.distance - 4.5) < 1e-6)
+
+	// Raycast hits convex hull
+	let hHull = w.Raycast(vecmath.Ray3.New(vecmath.Vec3.New(15.0, 0.0, -5.0), vecmath.Vec3.UnitZ()), 10.0)
+	t.Assert(hHull.hit)
+	t.Assert(hHull.bodyId.Equals(hullId))
+	t.Assert(math.Abs(hHull.distance - 4.2) < 0.01)
+
+	// Raycast miss / parallel
+	let hMiss = w.Raycast(vecmath.Ray3.New(vecmath.Vec3.New(0.0, 10.0, 0.0), vecmath.Vec3.UnitX()), 50.0)
+	t.Assert(!hMiss.hit)
+
+	// SweepSphere hits sphere earlier by sweep radius
+	let sw = w.SweepSphere(vecmath.Vec3.New(-5.0, 0.0, 0.0), 0.5, vecmath.Vec3.UnitX(), 20.0)
+	t.Assert(sw.hit)
+	t.Assert(sw.bodyId.Equals(sph))
+	t.Assert(math.Abs(sw.distance - 3.5) < 1e-6)
+
+	// SweepSphere grazing past sphere (hits sphere of radius 1.0+0.5 = 1.5 at y=1.3)
+	let swGraze = w.SweepSphere(vecmath.Vec3.New(-5.0, 1.3, 0.0), 0.5, vecmath.Vec3.UnitX(), 20.0)
+	t.Assert(swGraze.hit)
+	t.Assert(swGraze.bodyId.Equals(sph))
+
+	// OverlapAabb
+	var hits: List[BodyId3d] = []
+	let cnt = w.OverlapAabb(
+		vecmath.Aabb3.New(vecmath.Vec3.New(-2.0, -2.0, -2.0), vecmath.Vec3.New(7.0, 2.0, 2.0)),
+		var hits
+	)
+	t.Equal(cnt, 2)
+	t.Equal(hits.Len(), 2)
+	t.Assert((hits[0].Equals(sph) && hits[1].Equals(boxId)) || (hits[0].Equals(boxId) && hits[1].Equals(sph)))
+}
+
+@Test
+fun TestBodyLifecycleAndHandles(t: ^testing.Test) {
+	var w = MustWorld(Physics3dOptions.Default())
+	let id1 = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.New(0.0, 1.0, 0.0)
+		mass: 2.0
+		sleeping: true
+	})
+	t.Equal(w.BodyCount(), 1)
+	w.WakeBody(id1)
+	t.Assert(!MustGet(w, id1).sleeping)
+
+	match w.ApplyForce(id1, vecmath.Vec3.New(0.0, 10.0, 0.0)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ApplyForce failed: " + e.ToString())
+	}
+	match w.ApplyImpulse(id1, vecmath.Vec3.New(2.0, 0.0, 0.0), vecmath.Vec3.New(0.0, 1.5, 0.0)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ApplyImpulse failed: " + e.ToString())
+	}
+	let bAfter = MustGet(w, id1)
+	t.Assert(math.Abs(bAfter.linearVelocity.x - 1.0) < 1e-9)
+	t.Assert(bAfter.angularVelocity.z < 0.0)
+
+	match w.SetTransform(id1, vecmath.Vec3.New(3.0, 4.0, 5.0), vecmath.Quat.Identity()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetTransform failed: " + e.ToString())
+	}
+	t.Assert(MustGet(w, id1).position.ApproxEq(vecmath.Vec3.New(3.0, 4.0, 5.0)))
+
+	match w.RemoveBody(id1) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("RemoveBody failed: " + e.ToString())
+	}
+	t.Equal(w.BodyCount(), 0)
+	t.Assert(w.GetBody(id1) == .None)
+
+	// Reused slot must have incremented generation so stale handle remains invalid
+	let id2 = MustAdd(var w, Body3d{
+		bodyType: .Static
+		collider: .Sphere{ radius: 0.5 }
+		position: vecmath.Vec3.Zero()
+	})
+	t.Equal(id2.index, id1.index)
+	t.Assert(!id2.Equals(id1))
+	t.Assert(w.GetBody(id1) == .None)
+	t.Assert(w.GetBody(id2) != .None)
+}

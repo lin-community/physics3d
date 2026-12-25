@@ -1,0 +1,328 @@
+//! Structured errors, pre-allocation budgets, simulation options, and numeric guards.
+
+import core.math
+import vecmath
+
+const P3D_F64_MAX: F64 = 1.7976931348623157e308
+const P3D_EPS: F64 = 1e-12
+const P3D_LEN_SQ_EPS: F64 = 1e-24
+
+/// Error categories returned by `physics3d` operations.
+pub enum Physics3dErrorKind {
+	InvalidArgument
+	InvalidBody
+	InvalidCollider
+	LimitExceeded
+	NumericalInstability
+}
+
+/// Structured error value returned by fallible `physics3d` APIs.
+pub struct Physics3dError {
+	pub kind: Physics3dErrorKind
+	pub message: String
+}
+
+def Physics3dError {
+	/// Constructs a `Physics3dError` with the given `kind` and human-readable `message`.
+	pub fun New(kind: Physics3dErrorKind, message: String) -> Physics3dError {
+		Physics3dError{ kind: kind; message: message }
+	}
+}
+
+def Physics3dError: ToString {
+	pub fun ToString(self) -> String {
+		let tag = match self.kind {
+			.InvalidArgument => "InvalidArgument"
+			.InvalidBody => "InvalidBody"
+			.InvalidCollider => "InvalidCollider"
+			.LimitExceeded => "LimitExceeded"
+			.NumericalInstability => "NumericalInstability"
+		}
+		"physics3d." + tag + ": " + self.message
+	}
+}
+
+/// Pre-allocation safety limits enforced before allocating or iterating.
+pub struct Physics3dLimits {
+	pub maxBodies: I64 = 16_384
+	pub maxHullVertices: I64 = 256
+	pub maxPairs: I64 = 65_536
+	pub maxManifolds: I64 = 32_768
+	pub maxGjkIterations: I64 = 64
+	pub maxEpaIterations: I64 = 64
+	pub maxEpaFaces: I64 = 128
+	pub maxVelocityIterations: I64 = 32
+	pub maxPositionIterations: I64 = 8
+	pub maxOverlapResults: I64 = 4_096
+}
+
+def Physics3dLimits {
+	/// Returns default safety budgets.
+	pub fun Default() -> Physics3dLimits {
+		Physics3dLimits{}
+	}
+
+	/// Validates that all budget limits are strictly positive and within safe bounds.
+	pub fun Validate(self) -> Unit ! Physics3dError {
+		if self.maxBodies <= 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxBodies must be > 0"))
+		}
+		if self.maxHullVertices < 4 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxHullVertices must be >= 4"))
+		}
+		if self.maxPairs <= 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxPairs must be > 0"))
+		}
+		if self.maxManifolds <= 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxManifolds must be > 0"))
+		}
+		if self.maxGjkIterations <= 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxGjkIterations must be > 0"))
+		}
+		if self.maxEpaIterations <= 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxEpaIterations must be > 0"))
+		}
+		if self.maxEpaFaces < 4 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxEpaFaces must be >= 4"))
+		}
+		if self.maxVelocityIterations <= 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxVelocityIterations must be > 0"))
+		}
+		if self.maxPositionIterations < 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxPositionIterations must be >= 0"))
+		}
+		if self.maxOverlapResults <= 0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxOverlapResults must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration options for a `World3d` simulation instance.
+pub struct Physics3dOptions {
+	pub gravity: vecmath.Vec3 = vecmath.Vec3.New(0.0, -9.81, 0.0)
+	pub velocityIterations: I64 = 8
+	pub positionIterations: I64 = 3
+	pub enableSleeping: Bool = true
+	pub enableWarmStarting: Bool = true
+	pub sleepLinearThreshold: F64 = 0.05
+	pub sleepAngularThreshold: F64 = 0.05
+	pub sleepTimeThreshold: F64 = 0.5
+	pub baumgarteBeta: F64 = 0.2
+	pub penetrationSlop: F64 = 0.005
+	pub maxCorrectionSpeed: F64 = 4.0
+	pub fatAabbMargin: F64 = 0.1
+	pub aabbPredictScale: F64 = 2.0
+	pub limits: Physics3dLimits = Physics3dLimits.Default()
+}
+
+def Physics3dOptions {
+	/// Returns default simulation options.
+	pub fun Default() -> Physics3dOptions {
+		Physics3dOptions{}
+	}
+
+	/// Validates options and embedded `limits`.
+	pub fun Validate(self) -> Unit ! Physics3dError {
+		try self.limits.Validate()
+		if !IsFiniteVec3(self.gravity) {
+			return .Err(Physics3dError.New(.InvalidArgument, "gravity must be finite"))
+		}
+		if self.velocityIterations <= 0 || self.velocityIterations > self.limits.maxVelocityIterations {
+			return .Err(Physics3dError.New(.LimitExceeded, "velocityIterations out of range"))
+		}
+		if self.positionIterations < 0 || self.positionIterations > self.limits.maxPositionIterations {
+			return .Err(Physics3dError.New(.LimitExceeded, "positionIterations out of range"))
+		}
+		if !IsFiniteF64(self.sleepLinearThreshold) || self.sleepLinearThreshold < 0.0 ||
+				!IsFiniteF64(self.sleepAngularThreshold) || self.sleepAngularThreshold < 0.0 ||
+				!IsFiniteF64(self.sleepTimeThreshold) || self.sleepTimeThreshold < 0.0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "sleep thresholds must be finite and >= 0"))
+		}
+		if !IsFiniteF64(self.baumgarteBeta) || self.baumgarteBeta < 0.0 || self.baumgarteBeta > 1.0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "baumgarteBeta must be in [0, 1]"))
+		}
+		if !IsFiniteF64(self.penetrationSlop) || self.penetrationSlop < 0.0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "penetrationSlop must be finite and >= 0"))
+		}
+		if !IsFiniteF64(self.maxCorrectionSpeed) || self.maxCorrectionSpeed < 0.0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "maxCorrectionSpeed must be finite and >= 0"))
+		}
+		if !IsFiniteF64(self.fatAabbMargin) || self.fatAabbMargin < 0.0 ||
+				!IsFiniteF64(self.aabbPredictScale) || self.aabbPredictScale < 0.0 {
+			return .Err(Physics3dError.New(.InvalidArgument, "AABB margin and predict scale must be finite and >= 0"))
+		}
+		.Ok(.())
+	}
+}
+
+@NoGC
+fun IsFiniteF64(x: F64) -> Bool {
+	x == x && x >= -P3D_F64_MAX && x <= P3D_F64_MAX
+}
+
+@NoGC
+fun IsFiniteVec3(v: vecmath.Vec3) -> Bool {
+	IsFiniteF64(v.x) && IsFiniteF64(v.y) && IsFiniteF64(v.z)
+}
+
+@NoGC
+fun IsFiniteQuat(q: vecmath.Quat) -> Bool {
+	IsFiniteF64(q.x) && IsFiniteF64(q.y) && IsFiniteF64(q.z) && IsFiniteF64(q.w)
+}
+
+@NoGC
+fun ClampF64(x: F64, lo: F64, hi: F64) -> F64 {
+	if x < lo {
+		lo
+	} else if x > hi {
+		hi
+	} else {
+		x
+	}
+}
+
+@NoGC
+fun SafeQuatNormalize(q: vecmath.Quat) -> vecmath.Quat {
+	if !IsFiniteQuat(q) {
+		return vecmath.Quat.Identity()
+	}
+	let lsq = q.LenSq()
+	if !(lsq >= 1e-12) || !IsFiniteF64(lsq) {
+		return vecmath.Quat.Identity()
+	}
+	let inv = 1.0 / math.Sqrt(lsq)
+	vecmath.Quat.New(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+}
+
+@NoGC
+fun SafeNormalizeOr(v: vecmath.Vec3, fallback: vecmath.Vec3) -> vecmath.Vec3 {
+	if !IsFiniteVec3(v) {
+		return fallback
+	}
+	let lsq = v.LenSq()
+	if !(lsq > P3D_LEN_SQ_EPS) || !IsFiniteF64(lsq) {
+		return fallback
+	}
+	let inv = 1.0 / math.Sqrt(lsq)
+	vecmath.Vec3.New(v.x * inv, v.y * inv, v.z * inv)
+}
+
+/// Builds two unit tangent vectors `(t1, t2)` perpendicular to unit normal `n`.
+@NoGC
+fun BuildTangentBasis(n: vecmath.Vec3) -> struct(vecmath.Vec3, vecmath.Vec3) {
+	let refVec = if math.Abs(n.y) < 0.9 {
+		vecmath.Vec3.UnitY()
+	} else {
+		vecmath.Vec3.UnitX()
+	}
+	let t1 = SafeNormalizeOr(refVec.Cross(n), vecmath.Vec3.UnitX())
+	let t2 = SafeNormalizeOr(n.Cross(t1), vecmath.Vec3.UnitZ())
+	.(t1, t2)
+}
+
+@NoGC
+fun PackPairKey(a: I32, b: I32) -> U64 {
+	var lo = a
+	var hi = b
+	if lo > hi {
+		let tmp = lo
+		lo = hi
+		hi = tmp
+	}
+	((lo as U32 as U64) << 32u64) | (hi as U32 as U64)
+}
+
+@NoGC
+fun UnpackPairA(key: U64) -> I32 {
+	(key >> 32u64) as U32 as I32
+}
+
+@NoGC
+fun UnpackPairB(key: U64) -> I32 {
+	(key & 0xFFFFFFFFu64) as U32 as I32
+}
+
+@NoGC
+fun Mat3TransformVec3(m: vecmath.Mat3, v: vecmath.Vec3) -> vecmath.Vec3 {
+	m.MulVec3(v)
+}
+
+@NoGC
+fun ComputeWorldInvInertia(localInv: vecmath.Mat3, rot: vecmath.Quat) -> vecmath.Mat3 {
+	let r = rot.ToMat3()
+	r.Mul(localInv).Mul(r.Transpose())
+}
+
+@NoGC
+fun DefaultContactPoint() -> ContactPoint3d {
+	ContactPoint3d{
+		worldPointA: vecmath.Vec3.Zero()
+		worldPointB: vecmath.Vec3.Zero()
+		localPointA: vecmath.Vec3.Zero()
+		localPointB: vecmath.Vec3.Zero()
+		penetration: 0.0
+		normalImpulse: 0.0
+		tangentImpulse1: 0.0
+		tangentImpulse2: 0.0
+		featureId: 0u64
+	}
+}
+
+@NoGC
+fun MissRaycastHit() -> RaycastHit3d {
+	RaycastHit3d{
+		hit: false
+		bodyId: BodyId3d.Invalid()
+		distance: 0.0
+		point: vecmath.Vec3.Zero()
+		normal: vecmath.Vec3.Zero()
+	}
+}
+
+/// In-place iterative heapsort on `U64` pair keys (O(N log N) worst-case, deterministic, zero alloc).
+@NoGC
+fun SortPairsDeterministic(var arr: List[U64]) {
+	let n = arr.Len()
+	if n <= 1 {
+		return
+	}
+	var start = (n - 2) / 2
+	for start >= 0 {
+		SiftDownU64(var arr, start, n)
+		if start == 0 {
+			break
+		}
+		start -= 1
+	}
+	var end = n - 1
+	for end > 0 {
+		let tmp = arr[0]
+		arr[0] = arr[end]
+		arr[end] = tmp
+		SiftDownU64(var arr, 0, end)
+		end -= 1
+	}
+}
+
+@NoGC
+fun SiftDownU64(var arr: List[U64], rootStart: I64, end: I64) {
+	var root = rootStart
+	for root * 2 + 1 < end {
+		let child = root * 2 + 1
+		var swapIdx = root
+		if arr[swapIdx] < arr[child] {
+			swapIdx = child
+		}
+		if child + 1 < end && arr[swapIdx] < arr[child + 1] {
+			swapIdx = child + 1
+		}
+		if swapIdx == root {
+			return
+		}
+		let tmp = arr[root]
+		arr[root] = arr[swapIdx]
+		arr[swapIdx] = tmp
+		root = swapIdx
+	}
+}

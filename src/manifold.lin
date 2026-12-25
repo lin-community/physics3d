@@ -1,0 +1,364 @@
+//! 4-point Sutherland-Hodgman contact manifold clipping, area-maximizing reduction, and warm starting.
+
+import core.math
+import vecmath
+
+/// Clips a polygon (up to 8 vertices) against half-space `dot(p - planePt, planeNormal) >= 0`.
+fun ClipPolygonHalfSpace(
+	inPts: List[vecmath.Vec3],
+	inIds: List[U64],
+	var outPts: List[vecmath.Vec3],
+	var outIds: List[U64],
+	planePt: vecmath.Vec3,
+	planeNormal: vecmath.Vec3
+) {
+	outPts.Clear()
+	outIds.Clear()
+	let n = inPts.Len()
+	if n == 0 {
+		return
+	}
+	var prev = inPts[n - 1]
+	var prevId = inIds[n - 1]
+	var prevDist = prev.Sub(planePt).Dot(planeNormal)
+	var i: I64 = 0
+	for i < n {
+		let cur = inPts[i]
+		let curId = inIds[i]
+		let curDist = cur.Sub(planePt).Dot(planeNormal)
+		if curDist >= 0.0 {
+			if prevDist < 0.0 {
+				let t = prevDist / (prevDist - curDist)
+				outPts.Push(prev.Add(cur.Sub(prev).Scale(t)))
+				outIds.Push(prevId ^ (curId << 1u64))
+			}
+			outPts.Push(cur)
+			outIds.Push(curId)
+		} else if prevDist >= 0.0 {
+			let t = prevDist / (prevDist - curDist)
+			outPts.Push(prev.Add(cur.Sub(prev).Scale(t)))
+			outIds.Push(curId ^ (prevId << 1u64))
+		}
+		prev = cur
+		prevId = curId
+		prevDist = curDist
+		i += 1
+	}
+}
+
+/// Area-maximizing 4-point contact reduction (deepest -> farthest -> max triangle -> max quad).
+@NoGC
+fun ReduceManifoldToFour(
+	pts: List[vecmath.Vec3],
+	depths: List[F64],
+	ids: List[U64],
+	normal: vecmath.Vec3
+) -> struct(Array[I64, 4], I32) {
+	let n = pts.Len()
+	if n <= 4 {
+		var idx: Array[I64, 4] = [0, 0, 0, 0]
+		var k: I64 = 0
+		for k < n {
+			idx[k] = k
+			k += 1
+		}
+		return .(idx, n as I32)
+	}
+
+	// 1. Deepest penetrating point
+	var i0: I64 = 0
+	var maxDepth = depths[0]
+	var i: I64 = 1
+	for i < n {
+		if depths[i] > maxDepth {
+			maxDepth = depths[i]
+			i0 = i
+		}
+		i += 1
+	}
+	let p0 = pts[i0]
+
+	// 2. Point farthest from p0
+	var i1 = i0
+	var maxDistSq: F64 = -1.0
+	i = 0
+	for i < n {
+		if i == i0 {
+			i += 1
+			continue
+		}
+		let dSq = pts[i].Sub(p0).LenSq()
+		if dSq > maxDistSq {
+			maxDistSq = dSq
+			i1 = i
+		}
+		i += 1
+	}
+	let p1 = pts[i1]
+
+	// 3. Point maximizing triangle area with (p0, p1)
+	var i2 = i0
+	var maxTriArea: F64 = -1.0
+	let e01 = p1.Sub(p0)
+	i = 0
+	for i < n {
+		if i == i0 || i == i1 {
+			i += 1
+			continue
+		}
+		let area = math.Abs(e01.Cross(pts[i].Sub(p0)).Dot(normal))
+		if area > maxTriArea {
+			maxTriArea = area
+			i2 = i
+		}
+		i += 1
+	}
+	let p2 = pts[i2]
+
+	// 4. Point maximizing total quad area outside triangle (p0, p1, p2)
+	var i3 = i0
+	var maxQuadScore: F64 = -1.0
+	let e12 = p2.Sub(p1)
+	let e20 = p0.Sub(p2)
+	i = 0
+	for i < n {
+		if i == i0 || i == i1 || i == i2 {
+			i += 1
+			continue
+		}
+		let p = pts[i]
+		let a0 = math.Abs(e01.Cross(p.Sub(p0)).Dot(normal))
+		let a1 = math.Abs(e12.Cross(p.Sub(p1)).Dot(normal))
+		let a2 = math.Abs(e20.Cross(p.Sub(p2)).Dot(normal))
+		let score = math.Max(a0, math.Max(a1, a2)) + 1e-6 * (ids[i] & 0xFu64) as F64
+		if score > maxQuadScore {
+			maxQuadScore = score
+			i3 = i
+		}
+		i += 1
+	}
+
+	.([i0, i1, i2, i3], 4)
+}
+
+/// Builds a 1-to-4-point contact manifold between two colliding bodies.
+fun BuildContactManifold(
+	idA: BodyId3d,
+	bodyA: Body3d,
+	idB: BodyId3d,
+	bodyB: Body3d,
+	np: NarrowphaseResult,
+	slop: F64
+) -> ContactManifold3d {
+	var points: Array[ContactPoint3d, 4] = [
+		DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint()
+	]
+	let qA = SafeQuatNormalize(bodyA.rotation)
+	let qB = SafeQuatNormalize(bodyB.rotation)
+	let qAInv = qA.Conjugate()
+	let qBInv = qB.Conjugate()
+	let friction = math.Sqrt(math.Max(0.0, bodyA.friction) * math.Max(0.0, bodyB.friction))
+	let restitution = math.Max(0.0, math.Max(bodyA.restitution, bodyB.restitution))
+
+	// Try 4-point Sutherland-Hodgman face clipping for Box-Box face contacts
+	var clippedCount: I32 = 0
+	var useBoxClip = false
+	match bodyA.collider {
+		.Box{ halfExtents: heA } => {
+			match bodyB.collider {
+				.Box{ halfExtents: heB } => {
+					if np.satAxis >= 0 && np.satAxis < 6 {
+						useBoxClip = true
+						let rotA = qA.ToMat3()
+						let rotB = qB.ToMat3()
+						let refIsA = np.satAxis < 3
+						let refFace = if refIsA {
+							GetBoxFace(heA, bodyA.position, rotA, np.normal)
+						} else {
+							GetBoxFace(heB, bodyB.position, rotB, -np.normal)
+						}
+						let incFace = if refIsA {
+							GetBoxFace(heB, bodyB.position, rotB, -refFace.normal)
+						} else {
+							GetBoxFace(heA, bodyA.position, rotA, -refFace.normal)
+						}
+
+						let baseFeature = ((refFace.axisId as U64) << 16u64) |
+							((if refFace.sign > 0 { 1u64 } else { 0u64 }) << 15u64) |
+							((incFace.axisId as U64) << 8u64) |
+							((if incFace.sign > 0 { 1u64 } else { 0u64 }) << 7u64) |
+							(if refIsA { 1u64 << 20u64 } else { 0u64 })
+
+						var bufA: List[vecmath.Vec3] = [
+							incFace.verts[0], incFace.verts[1], incFace.verts[2], incFace.verts[3]
+						]
+						var idBufA: List[U64] = [
+							baseFeature | 0u64, baseFeature | 1u64, baseFeature | 2u64,
+							baseFeature | 3u64
+						]
+						var bufB: List[vecmath.Vec3] = []
+						var idBufB: List[U64] = []
+
+						// Clip against 4 side planes of reference face
+						let sideOffsetU = refFace.uAxis.Scale(refFace.uHalf)
+						let sideOffsetV = refFace.vAxis.Scale(refFace.vHalf)
+						ClipPolygonHalfSpace(
+							bufA,
+							idBufA,
+							var bufB,
+							var idBufB,
+							refFace.center.Sub(sideOffsetU),
+							refFace.uAxis
+						)
+						ClipPolygonHalfSpace(
+							bufB,
+							idBufB,
+							var bufA,
+							var idBufA,
+							refFace.center.Add(sideOffsetU),
+							-refFace.uAxis
+						)
+						ClipPolygonHalfSpace(
+							bufA,
+							idBufA,
+							var bufB,
+							var idBufB,
+							refFace.center.Sub(sideOffsetV),
+							refFace.vAxis
+						)
+						ClipPolygonHalfSpace(
+							bufB,
+							idBufB,
+							var bufA,
+							var idBufA,
+							refFace.center.Add(sideOffsetV),
+							-refFace.vAxis
+						)
+
+						let candPts: List[vecmath.Vec3] = []
+						let candDepths: List[F64] = []
+						let candIds: List[U64] = []
+						var ci: I64 = 0
+						for ci < bufA.Len() {
+							let p = bufA[ci]
+							let sep = p.Sub(refFace.center).Dot(refFace.normal)
+							if sep <= slop * 2.0 + 1e-4 {
+								let pen = math.Max(0.0, -sep)
+								candPts.Push(p)
+								candDepths.Push(pen)
+								candIds.Push(idBufA[ci])
+							}
+							ci += 1
+						}
+
+						if candPts.Len() > 0 {
+							let reduced = ReduceManifoldToFour(candPts, candDepths, candIds, refFace.normal)
+							let sel = reduced.0
+							clippedCount = reduced.1
+							var k: I32 = 0
+							for k < clippedCount {
+								let idx = sel[k as I64]
+								let incPt = candPts[idx]
+								let pen = candDepths[idx]
+								let refPt = incPt.Add(refFace.normal.Scale(pen))
+								let wpA = if refIsA { refPt } else { incPt }
+								let wpB = if refIsA { incPt } else { refPt }
+								points[k as I64] = ContactPoint3d{
+									worldPointA: wpA
+									worldPointB: wpB
+									localPointA: qAInv.RotateVec3(wpA.Sub(bodyA.position))
+									localPointB: qBInv.RotateVec3(wpB.Sub(bodyB.position))
+									penetration: pen
+									normalImpulse: 0.0
+									tangentImpulse1: 0.0
+									tangentImpulse2: 0.0
+									featureId: candIds[idx]
+								}
+								k += 1
+							}
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+		_ => {}
+	}
+
+	if !useBoxClip || clippedCount == 0 {
+		clippedCount = 1
+		points[0] = ContactPoint3d{
+			worldPointA: np.pointA
+			worldPointB: np.pointB
+			localPointA: qAInv.RotateVec3(np.pointA.Sub(bodyA.position))
+			localPointB: qBInv.RotateVec3(np.pointB.Sub(bodyB.position))
+			penetration: math.Max(0.0, np.penetration)
+			normalImpulse: 0.0
+			tangentImpulse1: 0.0
+			tangentImpulse2: 0.0
+			featureId: if np.satAxis >= 0 {
+				(np.satAxis as U64) << 24u64
+			} else {
+				1u64
+			}
+		}
+	}
+
+	ContactManifold3d{
+		bodyA: idA
+		bodyB: idB
+		normal: np.normal
+		pointCount: clippedCount
+		points: points
+		friction: friction
+		restitution: restitution
+		persisting: false
+	}
+}
+
+/// Transfers accumulated impulses from `prev` manifold to `cur` by matching `featureId`.
+@NoGC
+fun MatchWarmStart(var cur: ContactManifold3d, prev: ContactManifold3d) {
+	if prev.normal.Dot(cur.normal) < 0.8 {
+		return
+	}
+	var matched = false
+	var ci: I32 = 0
+	for ci < cur.pointCount {
+		var cp = cur.points[ci as I64]
+		var pi: I32 = 0
+		var bestIdx: I32 = -1
+		for pi < prev.pointCount {
+			let pp = prev.points[pi as I64]
+			if pp.featureId == cp.featureId {
+				bestIdx = pi
+				break
+			}
+			pi += 1
+		}
+		if bestIdx < 0 {
+			// Fallback: spatial proximity match in local space
+			var bestDistSq: F64 = 0.0025
+			pi = 0
+			for pi < prev.pointCount {
+				let pp = prev.points[pi as I64]
+				let dSq = pp.localPointA.Sub(cp.localPointA).LenSq() + pp.localPointB.Sub(cp.localPointB).LenSq()
+				if dSq < bestDistSq {
+					bestDistSq = dSq
+					bestIdx = pi
+				}
+				pi += 1
+			}
+		}
+		if bestIdx >= 0 {
+			let pp = prev.points[bestIdx as I64]
+			cp.normalImpulse = pp.normalImpulse
+			cp.tangentImpulse1 = pp.tangentImpulse1
+			cp.tangentImpulse2 = pp.tangentImpulse2
+			cur.points[ci as I64] = cp
+			matched = true
+		}
+		ci += 1
+	}
+	cur.persisting = matched
+}

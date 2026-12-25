@@ -1,0 +1,218 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import vecmath
+
+fun BenchNextU64(var state: U64) -> U64 {
+	state = state * 6364136223846793005u64 + 1442695040888963407u64
+	state
+}
+
+fun BenchRange(var state: U64, lo: F64, hi: F64) -> F64 {
+	lo + (hi - lo) * ((BenchNextU64(var state) >> 11u64) as F64 / 9007199254740992.0)
+}
+
+fun BenchMustWorld(opts: Physics3dOptions) -> ^World3d {
+	match World3d.New(opts) {
+		.Ok(w) => box w
+		.Err(e) => panic ("bench World3d.New failed: " + e.ToString())
+	}
+}
+
+fun BenchMustAdd(w: ^World3d, b: Body3d) {
+	match w.AddBody(b) {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench AddBody failed: " + e.ToString())
+	}
+}
+
+@Bench
+fun BenchBroadphaseBvh200Bodies(b: ^testing.Bench) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	let w = BenchMustWorld(opts)
+	var rng: U64 = 100200300u64
+	var i: I64 = 0
+	for i < 200 {
+		BenchMustAdd(w, Body3d{
+			bodyType: .Dynamic
+			collider: .Box{ halfExtents: vecmath.Vec3.New(0.6, 0.6, 0.6) }
+			position: vecmath.Vec3.New(
+				BenchRange(var rng, -20.0, 20.0),
+				BenchRange(var rng, -20.0, 20.0),
+				BenchRange(var rng, -20.0, 20.0)
+			)
+			linearVelocity: vecmath.Vec3.New(
+				BenchRange(var rng, -2.0, 2.0),
+				BenchRange(var rng, -2.0, 2.0),
+				BenchRange(var rng, -2.0, 2.0)
+			)
+			mass: 1.0
+		})
+		i += 1
+	}
+	b.Iter(() => {
+		var bi: I64 = 0
+		for bi < w.bodies.Len() {
+			let body = w.bodies[bi]
+			let tight = body.collider.ComputeWorldAabb(body.position, body.rotation)
+			_ = w.bvh.Update(
+				body.bvhNode,
+				tight,
+				body.linearVelocity.Scale(0.0166),
+				opts.fatAabbMargin,
+				opts.aabbPredictScale
+			)
+			bi += 1
+		}
+		match w.bvh.CollectPairs(w.bodies, var w.pairsScratch, var w.bvhStackScratch, opts.limits.maxPairs) {
+			.Ok(_) => {}
+			.Err(e) => panic ("bench CollectPairs failed: " + e.ToString())
+		}
+		b.Keep(w.pairsScratch.Len())
+	})
+}
+
+@Bench
+fun BenchGjkEpaConvexPairs500(b: ^testing.Bench) {
+	let limits = Physics3dLimits.Default()
+	var rng: U64 = 400500600u64
+	let colA: Collider3d = .Box{ halfExtents: vecmath.Vec3.New(0.6, 0.5, 0.7) }
+	let colB: Collider3d = .Capsule{ halfHeight: 0.4; radius: 0.35 }
+	let colC: Collider3d = .ConvexHull{
+		vertices: [
+			vecmath.Vec3.New(-0.5, -0.5, -0.5),
+			vecmath.Vec3.New(0.5, -0.5, -0.5),
+			vecmath.Vec3.New(0.5, 0.5, -0.5),
+			vecmath.Vec3.New(-0.5, 0.5, -0.5),
+			vecmath.Vec3.New(-0.5, -0.5, 0.5),
+			vecmath.Vec3.New(0.5, -0.5, 0.5),
+			vecmath.Vec3.New(0.5, 0.5, 0.5),
+			vecmath.Vec3.New(-0.5, 0.5, 0.5)
+		]
+	}
+	let rotsA: List[vecmath.Mat3] = []
+	let rotsB: List[vecmath.Mat3] = []
+	let posBs: List[vecmath.Vec3] = []
+	var i: I64 = 0
+	for i < 500 {
+		rotsA.Push(vecmath.Quat.FromEuler(
+			BenchRange(var rng, -1.5, 1.5),
+			BenchRange(var rng, -1.5, 1.5),
+			BenchRange(var rng, -1.5, 1.5)
+		).ToMat3())
+		rotsB.Push(vecmath.Quat.FromEuler(
+			BenchRange(var rng, -1.5, 1.5),
+			BenchRange(var rng, -1.5, 1.5),
+			BenchRange(var rng, -1.5, 1.5)
+		).ToMat3())
+		posBs.Push(vecmath.Vec3.New(BenchRange(var rng, -0.6, 0.6), BenchRange(var rng, -0.6, 0.6), BenchRange(var rng, -0.6, 0.6)))
+		i += 1
+	}
+	let origin = vecmath.Vec3.Zero()
+	b.Iter(() => {
+		var hitSum: I64 = 0
+		var k: I64 = 0
+		for k < 500 {
+			let res = if k % 2 == 0 {
+				CollideGjkEpa(colA, origin, rotsA[k], colB, posBs[k], rotsB[k], limits)
+			} else {
+				CollideGjkEpa(colA, origin, rotsA[k], colC, posBs[k], rotsB[k], limits)
+			}
+			if res.hit {
+				hitSum += 1
+			}
+			k += 1
+		}
+		b.Keep(hitSum)
+	})
+}
+
+@Bench
+fun BenchWorldStepStack50Boxes(b: ^testing.Bench) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	opts.velocityIterations = 8
+	opts.positionIterations = 3
+	let w = BenchMustWorld(opts)
+	BenchMustAdd(w, Body3d{
+		bodyType: .Static
+		collider: .Box{ halfExtents: vecmath.Vec3.New(20.0, 0.5, 20.0) }
+		position: vecmath.Vec3.New(0.0, -0.5, 0.0)
+		restitution: 0.0
+		friction: 0.6
+	})
+	var i: I64 = 0
+	for i < 50 {
+		let stackIdx = i / 5
+		let layer = i % 5
+		BenchMustAdd(w, Body3d{
+			bodyType: .Dynamic
+			collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) }
+			position: vecmath.Vec3.New(-10.0 + stackIdx as F64 * 2.2, 0.5 + layer as F64 * 1.0, 0.0)
+			mass: 1.0
+			restitution: 0.0
+			friction: 0.6
+		})
+		i += 1
+	}
+	b.Iter(() => {
+		match w.Step(1.0 / 60.0) {
+			.Ok(_) => {}
+			.Err(e) => panic ("bench Step failed: " + e.ToString())
+		}
+		b.Keep(w.ManifoldCount())
+	})
+}
+
+@Bench
+fun BenchRaycastWorld500Rays(b: ^testing.Bench) {
+	let opts = Physics3dOptions.Default()
+	let w = BenchMustWorld(opts)
+	var rng: U64 = 700800900u64
+	var i: I64 = 0
+	for i < 200 {
+		BenchMustAdd(w, Body3d{
+			bodyType: .Static
+			collider: if i % 2 == 0 {
+				.Box{ halfExtents: vecmath.Vec3.New(0.6, 0.6, 0.6) }
+			} else {
+				.Sphere{ radius: 0.65 }
+			}
+			position: vecmath.Vec3.New(
+				BenchRange(var rng, -18.0, 18.0),
+				BenchRange(var rng, -18.0, 18.0),
+				BenchRange(var rng, -18.0, 18.0)
+			)
+		})
+		i += 1
+	}
+	let rays: List[vecmath.Ray3] = []
+	i = 0
+	for i < 500 {
+		let orig = vecmath.Vec3.New(
+			BenchRange(var rng, -20.0, 20.0),
+			BenchRange(var rng, -20.0, 20.0),
+			BenchRange(var rng, -20.0, 20.0)
+		)
+		let dir = vecmath.Vec3.New(
+			BenchRange(var rng, -1.0, 1.0),
+			BenchRange(var rng, -1.0, 1.0),
+			BenchRange(var rng, -1.0, 1.0)
+		)
+		rays.Push(vecmath.Ray3.New(orig, dir))
+		i += 1
+	}
+	b.Iter(() => {
+		var hitSum: I64 = 0
+		var r: I64 = 0
+		for r < 500 {
+			if w.Raycast(rays[r], 40.0).hit {
+				hitSum += 1
+			}
+			r += 1
+		}
+		b.Keep(hitSum)
+	})
+}

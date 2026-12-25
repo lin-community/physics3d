@@ -1,0 +1,239 @@
+//! Analytic fast-path narrowphase detectors and face-biased SAT Box-Box solver.
+//!
+//! Convention: `normal` ALWAYS points from body A toward body B, and `penetration >= 0`.
+
+import core.math
+import vecmath
+
+struct NarrowphaseResult {
+	hit: Bool
+	normal: vecmath.Vec3
+	penetration: F64
+	pointA: vecmath.Vec3
+	pointB: vecmath.Vec3
+	satAxis: I32
+	usedAnalytic: Bool
+}
+
+@NoGC
+fun MissNarrowphase() -> NarrowphaseResult {
+	NarrowphaseResult{
+		hit: false
+		normal: vecmath.Vec3.UnitY()
+		penetration: 0.0
+		pointA: vecmath.Vec3.Zero()
+		pointB: vecmath.Vec3.Zero()
+		satAxis: -1
+		usedAnalytic: false
+	}
+}
+
+@NoGC
+fun FlipNarrowphase(r: NarrowphaseResult) -> NarrowphaseResult {
+	NarrowphaseResult{
+		hit: r.hit
+		normal: -r.normal
+		penetration: r.penetration
+		pointA: r.pointB
+		pointB: r.pointA
+		satAxis: r.satAxis
+		usedAnalytic: r.usedAnalytic
+	}
+}
+
+@NoGC
+fun CollideSphereSphere(posA: vecmath.Vec3, rA: F64, posB: vecmath.Vec3, rB: F64) -> NarrowphaseResult {
+	let diff = posB.Sub(posA)
+	let distSq = diff.LenSq()
+	let rSum = rA + rB
+	if distSq > rSum * rSum {
+		return MissNarrowphase()
+	}
+	let dist = math.Sqrt(distSq)
+	let normal = if dist > 1e-12 {
+		diff.Scale(1.0 / dist)
+	} else {
+		vecmath.Vec3.UnitY()
+	}
+	NarrowphaseResult{
+		hit: true
+		normal: normal
+		penetration: rSum - dist
+		pointA: posA.Add(normal.Scale(rA))
+		pointB: posB.Sub(normal.Scale(rB))
+		satAxis: -1
+		usedAnalytic: true
+	}
+}
+
+@NoGC
+fun CollideSphereBox(
+	posS: vecmath.Vec3,
+	rS: F64,
+	posB: vecmath.Vec3,
+	rotB: vecmath.Mat3,
+	rotBT: vecmath.Mat3,
+	he: vecmath.Vec3
+) -> NarrowphaseResult {
+	let localS = rotBT.MulVec3(posS.Sub(posB))
+	let cx = ClampF64(localS.x, -he.x, he.x)
+	let cy = ClampF64(localS.y, -he.y, he.y)
+	let cz = ClampF64(localS.z, -he.z, he.z)
+	let clampedLocal = vecmath.Vec3.New(cx, cy, cz)
+	let delta = localS.Sub(clampedLocal)
+	let distSq = delta.LenSq()
+	if distSq > rS * rS {
+		return MissNarrowphase()
+	}
+	var localNormal = vecmath.Vec3.Zero()
+	var pen: F64 = 0.0
+	var localPtB = clampedLocal
+	if distSq > 1e-18 {
+		let dist = math.Sqrt(distSq)
+		localNormal = delta.Scale(-1.0 / dist)
+		pen = rS - dist
+	} else {
+		let dx = he.x - math.Abs(localS.x)
+		let dy = he.y - math.Abs(localS.y)
+		let dz = he.z - math.Abs(localS.z)
+		if dx <= dy && dx <= dz {
+			let sx = if localS.x >= 0.0 { 1.0 } else { -1.0 }
+			localNormal = vecmath.Vec3.New(-sx, 0.0, 0.0)
+			localPtB = vecmath.Vec3.New(sx * he.x, localS.y, localS.z)
+			pen = dx + rS
+		} else if dy <= dz {
+			let sy = if localS.y >= 0.0 { 1.0 } else { -1.0 }
+			localNormal = vecmath.Vec3.New(0.0, -sy, 0.0)
+			localPtB = vecmath.Vec3.New(localS.x, sy * he.y, localS.z)
+			pen = dy + rS
+		} else {
+			let sz = if localS.z >= 0.0 { 1.0 } else { -1.0 }
+			localNormal = vecmath.Vec3.New(0.0, 0.0, -sz)
+			localPtB = vecmath.Vec3.New(localS.x, localS.y, sz * he.z)
+			pen = dz + rS
+		}
+	}
+	let worldNormal = SafeNormalizeOr(rotB.MulVec3(localNormal), vecmath.Vec3.UnitY())
+	let worldPtB = rotB.MulVec3(localPtB).Add(posB)
+	let worldPtA = posS.Add(worldNormal.Scale(rS))
+	NarrowphaseResult{
+		hit: true
+		normal: worldNormal
+		penetration: pen
+		pointA: worldPtA
+		pointB: worldPtB
+		satAxis: -1
+		usedAnalytic: true
+	}
+}
+
+@NoGC
+fun CollideCapsuleSphere(
+	posC: vecmath.Vec3,
+	rotC: vecmath.Mat3,
+	hhC: F64,
+	rC: F64,
+	posS: vecmath.Vec3,
+	rS: F64
+) -> NarrowphaseResult {
+	let up = rotC.Col(1).Scale(hhC)
+	let p0 = posC.Sub(up)
+	let p1 = posC.Add(up)
+	let seg = p1.Sub(p0)
+	let segLenSq = seg.LenSq()
+	let t = if segLenSq > 1e-18 {
+		ClampF64(posS.Sub(p0).Dot(seg) / segLenSq, 0.0, 1.0)
+	} else {
+		0.0
+	}
+	let closest = p0.Add(seg.Scale(t))
+	CollideSphereSphere(closest, rC, posS, rS)
+}
+
+@NoGC
+fun BoxProjectRadius(rotMat: vecmath.Mat3, he: vecmath.Vec3, axis: vecmath.Vec3) -> F64 {
+	math.Abs(rotMat.Col(0).Dot(axis)) * he.x + math.Abs(rotMat.Col(1).Dot(axis)) * he.y +
+		math.Abs(rotMat.Col(2).Dot(axis)) * he.z
+}
+
+@NoGC
+fun CollideBoxBoxSat(
+	posA: vecmath.Vec3,
+	rotA: vecmath.Mat3,
+	heA: vecmath.Vec3,
+	posB: vecmath.Vec3,
+	rotB: vecmath.Mat3,
+	heB: vecmath.Vec3
+) -> NarrowphaseResult {
+	let t = posB.Sub(posA)
+	var minOverlap = P3D_F64_MAX
+	var bestNormal = vecmath.Vec3.UnitY()
+	var bestAxis: I32 = -1
+
+	var i: I32 = 0
+	for i < 6 {
+		let axis = if i < 3 {
+			rotA.Col(i as I64)
+		} else {
+			rotB.Col((i - 3) as I64)
+		}
+		let rA = BoxProjectRadius(rotA, heA, axis)
+		let rB = BoxProjectRadius(rotB, heB, axis)
+		let dist = math.Abs(t.Dot(axis))
+		let overlap = rA + rB - dist
+		if overlap < 0.0 {
+			return MissNarrowphase()
+		}
+		if overlap < minOverlap {
+			minOverlap = overlap
+			bestAxis = i
+			bestNormal = if t.Dot(axis) >= 0.0 { axis } else { -axis }
+		}
+		i += 1
+	}
+
+	let edgeBias = 0.995
+	var ia: I32 = 0
+	for ia < 3 {
+		let axisA = rotA.Col(ia as I64)
+		var ib: I32 = 0
+		for ib < 3 {
+			let axisB = rotB.Col(ib as I64)
+			let raw = axisA.Cross(axisB)
+			let lsq = raw.LenSq()
+			if lsq > 1e-12 {
+				let invL = 1.0 / math.Sqrt(lsq)
+				let axis = raw.Scale(invL)
+				let rA = BoxProjectRadius(rotA, heA, axis)
+				let rB = BoxProjectRadius(rotB, heB, axis)
+				let dist = math.Abs(t.Dot(axis))
+				let overlap = rA + rB - dist
+				if overlap < 0.0 {
+					return MissNarrowphase()
+				}
+				if overlap < minOverlap * edgeBias - 1e-5 {
+					minOverlap = overlap
+					bestAxis = 6 + ia * 3 + ib
+					bestNormal = if t.Dot(axis) >= 0.0 { axis } else { -axis }
+				}
+			}
+			ib += 1
+		}
+		ia += 1
+	}
+
+	let n = SafeNormalizeOr(bestNormal, vecmath.Vec3.UnitY())
+	let rotAT = rotA.Transpose()
+	let rotBT = rotB.Transpose()
+	let supA = SupportWorld(.Box{ halfExtents: heA }, posA, rotA, rotAT, n)
+	let supB = SupportWorld(.Box{ halfExtents: heB }, posB, rotB, rotBT, -n)
+	NarrowphaseResult{
+		hit: true
+		normal: n
+		penetration: minOverlap
+		pointA: supA
+		pointB: supB
+		satAxis: bestAxis
+		usedAnalytic: false
+	}
+}

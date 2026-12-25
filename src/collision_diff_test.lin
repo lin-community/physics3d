@@ -1,0 +1,532 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import vecmath
+
+fun DiffNextU64(var state: U64) -> U64 {
+	state = state * 6364136223846793005u64 + 1442695040888963407u64
+	state
+}
+
+fun DiffUnitF64(var state: U64) -> F64 {
+	let r = DiffNextU64(var state)
+	(r >> 11u64) as F64 / 9007199254740992.0
+}
+
+fun DiffRange(var state: U64, lo: F64, hi: F64) -> F64 {
+	lo + (hi - lo) * DiffUnitF64(var state)
+}
+
+fun DiffRandQuat(var state: U64) -> vecmath.Quat {
+	let pitch = DiffRange(var state, -vecmath.PI, vecmath.PI)
+	let yaw = DiffRange(var state, -vecmath.PI, vecmath.PI)
+	let roll = DiffRange(var state, -vecmath.PI, vecmath.PI)
+	vecmath.Quat.FromEuler(pitch, yaw, roll)
+}
+
+/// Differential test 1: Dynamic BVH broadphase vs O(N^2) brute force across 300 bodies (0 false negatives!).
+@Test
+fun TestDiffBvhVsBruteForce300Bodies(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	var w = match World3d.New(opts) {
+		.Ok(world) => world
+		.Err(e) => panic ("World3d.New failed: " + e.ToString())
+	}
+
+	var rng: U64 = 2026122501u64
+	let n: I64 = 300
+	var i: I64 = 0
+	for i < n {
+		let pos = vecmath.Vec3.New(
+			DiffRange(var rng, -15.0, 15.0),
+			DiffRange(var rng, -15.0, 15.0),
+			DiffRange(var rng, -15.0, 15.0)
+		)
+		let vel = vecmath.Vec3.New(
+			DiffRange(var rng, -3.0, 3.0),
+			DiffRange(var rng, -3.0, 3.0),
+			DiffRange(var rng, -3.0, 3.0)
+		)
+		let col: Collider3d = if i % 3 == 0 {
+			.Sphere{ radius: DiffRange(var rng, 0.5, 1.5) }
+		} else if i % 3 == 1 {
+			.Box{
+				halfExtents: vecmath.Vec3.New(
+					DiffRange(var rng, 0.4, 1.3),
+					DiffRange(var rng, 0.4, 1.3),
+					DiffRange(var rng, 0.4, 1.3)
+				)
+			}
+		} else {
+			.Capsule{
+				halfHeight: DiffRange(var rng, 0.3, 1.0)
+				radius: DiffRange(var rng, 0.3, 0.7)
+			}
+		}
+		match w.AddBody(Body3d{
+			bodyType: if i % 10 == 0 { .Static } else { .Dynamic }
+			collider: col
+			position: pos
+			rotation: DiffRandQuat(var rng)
+			linearVelocity: vel
+			mass: 1.0
+		}) {
+			.Ok(_) => {}
+			.Err(e) => panic ("AddBody failed: " + e.ToString())
+		}
+		i += 1
+	}
+
+	// Verify recall across 3 moving frames
+	var frame: I64 = 0
+	for frame < 3 {
+		var bi: I64 = 0
+		for bi < n {
+			var b = w.bodies[bi]
+			let isDyn = match b.bodyType {
+				.Dynamic => true
+				_ => false
+			}
+			if isDyn {
+				let np = b.position.Add(b.linearVelocity.Scale(0.25))
+				let tight = b.collider.ComputeWorldAabb(np, b.rotation)
+				_ = w.bvh.Update(b.bvhNode, tight, b.linearVelocity.Scale(0.25), opts.fatAabbMargin, opts.aabbPredictScale)
+				b.position = np
+				w.bodies[bi] = b
+			}
+			bi += 1
+		}
+
+		var pairs: List[U64] = []
+		var stack: List[I32] = []
+		match w.bvh.CollectPairs(w.bodies, var pairs, var stack, opts.limits.maxPairs) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("CollectPairs failed: " + e.ToString())
+		}
+
+		let bvhSet: Map[U64, Bool] = Map.New()
+		var pi: I64 = 0
+		for pi < pairs.Len() {
+			if pi > 0 {
+				t.Assert(pairs[pi] > pairs[pi - 1])
+			}
+			bvhSet.Set(pairs[pi], true)
+			pi += 1
+		}
+
+		// Brute-force O(N^2) ground truth on tight world AABBs
+		let aabbs: List[vecmath.Aabb3] = []
+		bi = 0
+		for bi < n {
+			let b = w.bodies[bi]
+			aabbs.Push(b.collider.ComputeWorldAabb(b.position, b.rotation))
+			bi += 1
+		}
+		var falseNegatives: I64 = 0
+		var a: I64 = 0
+		for a < n {
+			let bA = w.bodies[a]
+			let aStat = match bA.bodyType {
+				.Static => true
+				_ => false
+			}
+			var b = a + 1
+			for b < n {
+				let bB = w.bodies[b]
+				let bStat = match bB.bodyType {
+					.Static => true
+					_ => false
+				}
+				if !(aStat && bStat) && aabbs[a].Intersects(aabbs[b]) {
+					let key = PackPairKey(a as I32, b as I32)
+					if !bvhSet.GetOr(key, false) {
+						falseNegatives += 1
+					}
+				}
+				b += 1
+			}
+			a += 1
+		}
+		t.Equal(falseNegatives, 0)
+		frame += 1
+	}
+}
+
+/// Differential test 2: General GJK+EPA vs analytic Sphere-Sphere & Sphere-Box across 500 cases.
+@Test
+fun TestDiffGjkEpaVsAnalytic500Cases(t: ^testing.Test) {
+	let limits = Physics3dLimits.Default()
+	var rng: U64 = 98765432101u64
+	var tested: I64 = 0
+	var caseIdx: I64 = 0
+	for caseIdx < 250 {
+		// Sphere-Sphere overlapping case
+		let rA = DiffRange(var rng, 0.3, 1.5)
+		let rB = DiffRange(var rng, 0.3, 1.5)
+		let dir = SafeNormalizeOr(
+			vecmath.Vec3.New(
+				DiffRange(var rng, -1.0, 1.0),
+				DiffRange(var rng, -1.0, 1.0),
+				DiffRange(var rng, -1.0, 1.0)
+			),
+			vecmath.Vec3.UnitX()
+		)
+		let dist = (rA + rB) * DiffRange(var rng, 0.25, 0.92)
+		let posA = vecmath.Vec3.New(
+			DiffRange(var rng, -2.0, 2.0),
+			DiffRange(var rng, -2.0, 2.0),
+			DiffRange(var rng, -2.0, 2.0)
+		)
+		let posB = posA.Add(dir.Scale(dist))
+		let idMat = vecmath.Mat3.Identity()
+		let analytic = CollideSphereSphere(posA, rA, posB, rB)
+		let gjk = CollideGjkEpa(.Sphere{ radius: rA }, posA, idMat, .Sphere{ radius: rB }, posB, idMat, limits)
+		t.Assert(analytic.hit)
+		if !gjk.hit {
+			t.Fail("sph-sph gjk miss case " + caseIdx.ToString() + " axis=" + gjk.satAxis.ToString() +
+				" rA=" + rA.ToString() + " rB=" + rB.ToString() + " dist=" + dist.ToString() +
+				" anPen=" + analytic.penetration.ToString())
+			return
+		}
+		if gjk.normal.Dot(analytic.normal) < 0.995 {
+			t.Fail("sph-sph normal dot=" + gjk.normal.Dot(analytic.normal).ToString() + " gjkN=(" +
+				gjk.normal.x.ToString() + "," + gjk.normal.y.ToString() + "," +
+				gjk.normal.z.ToString() + ")" + " anN=(" + analytic.normal.x.ToString() + "," +
+				analytic.normal.y.ToString() + "," + analytic.normal.z.ToString() + ")" +
+				" gjkPen=" + gjk.penetration.ToString() + " anPen=" +
+				analytic.penetration.ToString() + " case " + caseIdx.ToString())
+			return
+		}
+		if math.Abs(gjk.penetration - analytic.penetration) > 1e-4 {
+			t.Fail("sph-sph pen gjk=" + gjk.penetration.ToString() + " an=" +
+				analytic.penetration.ToString() + " case " + caseIdx.ToString())
+			return
+		}
+		tested += 1
+		caseIdx += 1
+	}
+
+	caseIdx = 0
+	for caseIdx < 250 {
+		// Sphere-Box overlapping case (rotated box, sphere outside center)
+		let rS = DiffRange(var rng, 0.4, 1.2)
+		let he = vecmath.Vec3.New(
+			DiffRange(var rng, 0.5, 1.5),
+			DiffRange(var rng, 0.5, 1.5),
+			DiffRange(var rng, 0.5, 1.5)
+		)
+		let rotB = DiffRandQuat(var rng).ToMat3()
+		let posB = vecmath.Vec3.New(
+			DiffRange(var rng, -1.0, 1.0),
+			DiffRange(var rng, -1.0, 1.0),
+			DiffRange(var rng, -1.0, 1.0)
+		)
+		// Place sphere penetrating one of the 6 box faces clearly
+		let faceIdx = caseIdx % 6
+		let axis = rotB.Col((faceIdx / 2) as I64)
+		let sign = if faceIdx % 2 == 0 { 1.0 } else { -1.0 }
+		let faceHalf = if faceIdx / 2 == 0 {
+			he.x
+		} else if faceIdx / 2 == 1 {
+			he.y
+		} else {
+			he.z
+		}
+		let penTarget = DiffRange(var rng, 0.05, 0.25)
+		let uAxis = rotB.Col(((faceIdx / 2 + 1) % 3) as I64)
+		let vAxis = rotB.Col(((faceIdx / 2 + 2) % 3) as I64)
+		let uMax = if (faceIdx / 2 + 1) % 3 == 0 {
+			he.x
+		} else if (faceIdx / 2 + 1) % 3 == 1 {
+			he.y
+		} else {
+			he.z
+		}
+		let vMax = if (faceIdx / 2 + 2) % 3 == 0 {
+			he.x
+		} else if (faceIdx / 2 + 2) % 3 == 1 {
+			he.y
+		} else {
+			he.z
+		}
+		let posS = posB.Add(axis.Scale(sign * (faceHalf + rS - penTarget))).Add(uAxis.Scale(DiffRange(var rng, -uMax * 0.5, uMax * 0.5))).Add(vAxis.Scale(DiffRange(var rng, -vMax * 0.5, vMax * 0.5)))
+
+		let analytic = CollideSphereBox(posS, rS, posB, rotB, rotB.Transpose(), he)
+		let gjk = CollideGjkEpa(
+			.Sphere{ radius: rS },
+			posS,
+			vecmath.Mat3.Identity(),
+			.Box{ halfExtents: he },
+			posB,
+			rotB,
+			limits
+		)
+		t.Assert(analytic.hit)
+		if !gjk.hit {
+			t.Fail("sph-box gjk miss case " + caseIdx.ToString())
+			return
+		}
+		if gjk.normal.Dot(analytic.normal) < 0.995 {
+			t.Fail("sph-box normal dot=" + gjk.normal.Dot(analytic.normal).ToString() + " case " + caseIdx.ToString())
+			return
+		}
+		if math.Abs(gjk.penetration - analytic.penetration) > 1e-4 {
+			t.Fail("sph-box pen gjk=" + gjk.penetration.ToString() + " an=" +
+				analytic.penetration.ToString() + " case " + caseIdx.ToString())
+			return
+		}
+		tested += 1
+		caseIdx += 1
+	}
+	t.Equal(tested, 500)
+}
+
+/// Differential test 3: `@NoGC` SoA + `fixed` pointer solver vs naive reference OO loop (<= 1e-10).
+@Test
+fun TestDiffSolverSoaVsNaive(t: ^testing.Test) {
+	var rng: U64 = 555666777u64
+	let bodyCount: I64 = 12
+	let contactCount: I64 = 20
+	let iters: I64 = 8
+
+	var bodiesSoa: List[Body3d] = []
+	var bodiesRef: List[Body3d] = []
+	var i: I64 = 0
+	for i < bodyCount {
+		let isStatic = i == 0
+		let mass = if isStatic {
+			0.0
+		} else {
+			DiffRange(var rng, 0.5, 4.0)
+		}
+		let he = vecmath.Vec3.New(0.5, 0.5, 0.5)
+		let rot = DiffRandQuat(var rng)
+		let localInvI = if isStatic {
+			vecmath.Mat3.Zero()
+		} else {
+			ComputeBoxInvInertia(he, mass)
+		}
+		let b = Body3d{
+			bodyType: if isStatic { .Static } else { .Dynamic }
+			collider: .Box{ halfExtents: he }
+			position: vecmath.Vec3.New(i as F64 * 0.8, DiffRange(var rng, 0.0, 2.0), 0.0)
+			rotation: rot
+			linearVelocity: vecmath.Vec3.New(
+				DiffRange(var rng, -2.0, 2.0),
+				DiffRange(var rng, -3.0, 1.0),
+				DiffRange(var rng, -2.0, 2.0)
+			)
+			angularVelocity: vecmath.Vec3.New(
+				DiffRange(var rng, -1.0, 1.0),
+				DiffRange(var rng, -1.0, 1.0),
+				DiffRange(var rng, -1.0, 1.0)
+			)
+			mass: mass
+			invMass: if isStatic { 0.0 } else { 1.0 / mass }
+			localInvInertia: localInvI
+			worldInvInertia: if isStatic {
+				vecmath.Mat3.Zero()
+			} else {
+				ComputeWorldInvInertia(localInvI, rot)
+			}
+			friction: 0.45
+			restitution: 0.2
+			alive: true
+			generation: 0u32
+		}
+		bodiesSoa.Push(b)
+		bodiesRef.Push(b)
+		i += 1
+	}
+
+	var manifoldsSoa: List[ContactManifold3d] = []
+	var manifoldsRef: List[ContactManifold3d] = []
+	var ci: I64 = 0
+	for ci < contactCount {
+		let ia = (ci % (bodyCount - 1)) as I32
+		let ib = (ci % (bodyCount - 1) + 1) as I32
+		let bA = bodiesSoa[ia as I64]
+		let bB = bodiesSoa[ib as I64]
+		let n = SafeNormalizeOr(
+			vecmath.Vec3.New(DiffRange(var rng, -1.0, 1.0), DiffRange(var rng, 0.2, 1.0), DiffRange(var rng, -1.0, 1.0)),
+			vecmath.Vec3.UnitY()
+		)
+		let mid = bA.position.Add(bB.position).Scale(0.5)
+		var pts: Array[ContactPoint3d, 4] = [
+			DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint(),
+			DefaultContactPoint()
+		]
+		pts[0] = ContactPoint3d{
+			worldPointA: mid.Add(vecmath.Vec3.New(DiffRange(var rng, -0.2, 0.2), 0.0, DiffRange(var rng, -0.2, 0.2)))
+			worldPointB: mid.Add(vecmath.Vec3.New(DiffRange(var rng, -0.2, 0.2), 0.0, DiffRange(var rng, -0.2, 0.2)))
+			localPointA: vecmath.Vec3.Zero()
+			localPointB: vecmath.Vec3.Zero()
+			penetration: 0.02
+			normalImpulse: DiffRange(var rng, 0.0, 0.5)
+			tangentImpulse1: DiffRange(var rng, -0.1, 0.1)
+			tangentImpulse2: DiffRange(var rng, -0.1, 0.1)
+			featureId: ci as U64
+		}
+		let m = ContactManifold3d{
+			bodyA: BodyId3d{ index: ia; generation: 0u32 }
+			bodyB: BodyId3d{ index: ib; generation: 0u32 }
+			normal: n
+			pointCount: 1
+			points: pts
+			friction: 0.45
+			restitution: 0.2
+			persisting: true
+		}
+		manifoldsSoa.Push(m)
+		manifoldsRef.Push(m)
+		ci += 1
+	}
+
+	// Run SoA solver
+	var ws = SolverWorkspace.New()
+	ws.PackBodies(bodiesSoa)
+	ws.PackContacts(bodiesSoa, manifoldsSoa, true)
+	ws.SolveVelocitySoa(iters, true)
+	ws.UnpackVelocitiesAndImpulses(var bodiesSoa, var manifoldsSoa)
+
+	// Run naive OO reference solver
+	let rAs: List[vecmath.Vec3] = []
+	let rBs: List[vecmath.Vec3] = []
+	let ns: List[vecmath.Vec3] = []
+	let t1s: List[vecmath.Vec3] = []
+	let t2s: List[vecmath.Vec3] = []
+	let effNs: List[F64] = []
+	let effT1s: List[F64] = []
+	let effT2s: List[F64] = []
+	let biases: List[F64] = []
+	let impNs: List[F64] = []
+	let impT1s: List[F64] = []
+	let impT2s: List[F64] = []
+	ci = 0
+	for ci < contactCount {
+		let m = manifoldsRef[ci]
+		let bA = bodiesRef[m.bodyA.index as I64]
+		let bB = bodiesRef[m.bodyB.index as I64]
+		let cp = m.points[0]
+		let n = SafeNormalizeOr(m.normal, vecmath.Vec3.UnitY())
+		let basis = BuildTangentBasis(n)
+		let rA = cp.worldPointA.Sub(bA.position)
+		let rB = cp.worldPointB.Sub(bB.position)
+		let vA = bA.linearVelocity.Add(bA.angularVelocity.Cross(rA))
+		let vB = bB.linearVelocity.Add(bB.angularVelocity.Cross(rB))
+		let vn = vB.Sub(vA).Dot(n)
+		let bias = if vn < -P3D_RESTITUTION_THRESHOLD {
+			-m.restitution * vn
+		} else {
+			0.0
+		}
+		rAs.Push(rA)
+		rBs.Push(rB)
+		ns.Push(n)
+		t1s.Push(basis.0)
+		t2s.Push(basis.1)
+		effNs.Push(ComputeEffMass(bA.invMass, bB.invMass, bA.worldInvInertia, bB.worldInvInertia, rA, rB, n))
+		effT1s.Push(ComputeEffMass(bA.invMass, bB.invMass, bA.worldInvInertia, bB.worldInvInertia, rA, rB, basis.0))
+		effT2s.Push(ComputeEffMass(bA.invMass, bB.invMass, bA.worldInvInertia, bB.worldInvInertia, rA, rB, basis.1))
+		biases.Push(bias)
+		impNs.Push(cp.normalImpulse)
+		impT1s.Push(cp.tangentImpulse1)
+		impT2s.Push(cp.tangentImpulse2)
+		ci += 1
+	}
+
+	// Warm-start reference
+	ci = 0
+	for ci < contactCount {
+		let m = manifoldsRef[ci]
+		let ia = m.bodyA.index as I64
+		let ib = m.bodyB.index as I64
+		let jn = impNs[ci]
+		let jt1 = impT1s[ci]
+		let jt2 = impT2s[ci]
+		if jn != 0.0 || jt1 != 0.0 || jt2 != 0.0 {
+			let imp = ns[ci].Scale(jn).Add(t1s[ci].Scale(jt1)).Add(t2s[ci].Scale(jt2))
+			var bA = bodiesRef[ia]
+			var bB = bodiesRef[ib]
+			bA.linearVelocity = bA.linearVelocity.Sub(imp.Scale(bA.invMass))
+			bA.angularVelocity = bA.angularVelocity.Sub(bA.worldInvInertia.MulVec3(rAs[ci].Cross(imp)))
+			bB.linearVelocity = bB.linearVelocity.Add(imp.Scale(bB.invMass))
+			bB.angularVelocity = bB.angularVelocity.Add(bB.worldInvInertia.MulVec3(rBs[ci].Cross(imp)))
+			bodiesRef[ia] = bA
+			bodiesRef[ib] = bB
+		}
+		ci += 1
+	}
+
+	var it: I64 = 0
+	for it < iters {
+		ci = 0
+		for ci < contactCount {
+			let m = manifoldsRef[ci]
+			let ia = m.bodyA.index as I64
+			let ib = m.bodyB.index as I64
+			var bA = bodiesRef[ia]
+			var bB = bodiesRef[ib]
+			let rA = rAs[ci]
+			let rB = rBs[ci]
+			let n = ns[ci]
+			let vRel = bB.linearVelocity.Add(bB.angularVelocity.Cross(rB)).Sub(bA.linearVelocity.Add(bA.angularVelocity.Cross(rA)))
+			let vn = vRel.Dot(n)
+			let oldN = impNs[ci]
+			let newN = math.Max(0.0, oldN - (vn - biases[ci]) * effNs[ci])
+			let applyN = newN - oldN
+			impNs[ci] = newN
+			if applyN != 0.0 {
+				let imp = n.Scale(applyN)
+				bA.linearVelocity = bA.linearVelocity.Sub(imp.Scale(bA.invMass))
+				bA.angularVelocity = bA.angularVelocity.Sub(bA.worldInvInertia.MulVec3(rA.Cross(imp)))
+				bB.linearVelocity = bB.linearVelocity.Add(imp.Scale(bB.invMass))
+				bB.angularVelocity = bB.angularVelocity.Add(bB.worldInvInertia.MulVec3(rB.Cross(imp)))
+			}
+			let fvRel = bB.linearVelocity.Add(bB.angularVelocity.Cross(rB)).Sub(bA.linearVelocity.Add(bA.angularVelocity.Cross(rA)))
+			let oldT1 = impT1s[ci]
+			let oldT2 = impT2s[ci]
+			var newT1 = oldT1 - fvRel.Dot(t1s[ci]) * effT1s[ci]
+			var newT2 = oldT2 - fvRel.Dot(t2s[ci]) * effT2s[ci]
+			let maxF = m.friction * newN
+			let fSq = newT1 * newT1 + newT2 * newT2
+			if fSq > maxF * maxF {
+				let fLen = math.Sqrt(fSq)
+				if fLen > 1e-12 {
+					let s = maxF / fLen
+					newT1 = newT1 * s
+					newT2 = newT2 * s
+				} else {
+					newT1 = 0.0
+					newT2 = 0.0
+				}
+			}
+			let applyT1 = newT1 - oldT1
+			let applyT2 = newT2 - oldT2
+			impT1s[ci] = newT1
+			impT2s[ci] = newT2
+			if applyT1 != 0.0 || applyT2 != 0.0 {
+				let fImp = t1s[ci].Scale(applyT1).Add(t2s[ci].Scale(applyT2))
+				bA.linearVelocity = bA.linearVelocity.Sub(fImp.Scale(bA.invMass))
+				bA.angularVelocity = bA.angularVelocity.Sub(bA.worldInvInertia.MulVec3(rA.Cross(fImp)))
+				bB.linearVelocity = bB.linearVelocity.Add(fImp.Scale(bB.invMass))
+				bB.angularVelocity = bB.angularVelocity.Add(bB.worldInvInertia.MulVec3(rB.Cross(fImp)))
+			}
+			bodiesRef[ia] = bA
+			bodiesRef[ib] = bB
+			ci += 1
+		}
+		it += 1
+	}
+
+	i = 0
+	for i < bodyCount {
+		let vErr = bodiesSoa[i].linearVelocity.Sub(bodiesRef[i].linearVelocity).Len()
+		let wErr = bodiesSoa[i].angularVelocity.Sub(bodiesRef[i].angularVelocity).Len()
+		t.Assert(vErr <= 1e-10)
+		t.Assert(wErr <= 1e-10)
+		i += 1
+	}
+}
