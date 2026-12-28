@@ -49,7 +49,7 @@ fun HandleTriangleSimplex(
 	var s1: SupportVertex,
 	var s2: SupportVertex,
 	var count: I32,
-	var dir: vecmath.Vec3
+	var dir: vecmath.Vec3,
 ) -> Bool {
 	let a = s0.point
 	let b = s1.point
@@ -102,7 +102,7 @@ fun HandleTetraSimplex(
 	var s2: SupportVertex,
 	var s3: SupportVertex,
 	var count: I32,
-	var dir: vecmath.Vec3
+	var dir: vecmath.Vec3,
 ) -> Bool {
 	let a = s0.point
 	var b = s1.point
@@ -159,7 +159,7 @@ fun MakeEpaFaceOutward(verts: List[SupportVertex], a: I32, b: I32, c: I32, inter
 	} else {
 		n = vecmath.Vec3.UnitY()
 	}
-	var ia = a
+	let ia = a
 	var ib = b
 	var ic = c
 	// Orient face outward away from `interiorPt` (never flip relative to a boundary origin).
@@ -206,7 +206,7 @@ fun BarycentricOriginOnFace(
 	a: vecmath.Vec3,
 	b: vecmath.Vec3,
 	c: vecmath.Vec3,
-	proj: vecmath.Vec3
+	proj: vecmath.Vec3,
 ) -> struct(F64, F64, F64) {
 	let v0 = b.Sub(a)
 	let v1 = c.Sub(a)
@@ -256,7 +256,7 @@ fun CollideGjkEpa(
 	colB: Collider3d,
 	posB: vecmath.Vec3,
 	rotB: vecmath.Mat3,
-	limits: Physics3dLimits
+	limits: Physics3dLimits,
 ) -> NarrowphaseResult {
 	let rotAT = rotA.Transpose()
 	let rotBT = rotB.Transpose()
@@ -367,7 +367,13 @@ fun CollideGjkEpa(
 		verts.Push(p3)
 		verts.Push(p4)
 		verts.Push(p5)
-		let center = p0.point.Add(p1.point).Add(p2.point).Add(p3.point).Add(p4.point).Add(p5.point).Scale(1.0 / 6.0)
+		let center = p0.point
+			.Add(p1.point)
+			.Add(p2.point)
+			.Add(p3.point)
+			.Add(p4.point)
+			.Add(p5.point)
+			.Scale(1.0 / 6.0)
 		faces.Push(MakeEpaFaceOutward(verts, 0, 2, 4, center))
 		faces.Push(MakeEpaFaceOutward(verts, 0, 4, 3, center))
 		faces.Push(MakeEpaFaceOutward(verts, 0, 3, 5, center))
@@ -498,7 +504,7 @@ fun CollideBodies(bodyA: Body3d, bodyB: Body3d, limits: Physics3dLimits) -> Narr
 					bodyB.position,
 					rotB,
 					rotB.Transpose(),
-					heB
+					heB,
 				)
 				.Capsule{ halfHeight: hhB; radius: rB } => FlipNarrowphase(CollideCapsuleSphere(bodyB.position, rotB, hhB, rB, bodyA.position, rA))
 				_ => CollideGjkEpa(bodyA.collider, bodyA.position, rotA, bodyB.collider, bodyB.position, rotB, limits)

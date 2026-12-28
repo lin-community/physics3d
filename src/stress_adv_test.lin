@@ -1,6 +1,5 @@
 @file:When(BuildTarget.IS_TEST)
 
-import core.math
 import core.mem
 import std.testing
 import vecmath
@@ -54,7 +53,7 @@ fun BuildArenaWorld(bodyCount: I64) -> World3d {
 			bodyType: .Static
 			collider: .Box{ halfExtents: vecmath.Vec3.New(12.0, 6.0, 0.5) }
 			position: vecmath.Vec3.New(0.0, 5.5, 11.5)
-		}
+		},
 	]
 	var wi: I64 = 0
 	for wi < walls.Len() {
@@ -189,7 +188,7 @@ fun TestAdversarialLimitsAndColliders(t: ^testing.Test) {
 	var ov: List[BodyId3d] = []
 	let ovCount = w.OverlapAabb(
 		vecmath.Aabb3.New(vecmath.Vec3.New(-10.0, -10.0, -10.0), vecmath.Vec3.New(10.0, 10.0, 10.0)),
-		var ov
+		var ov,
 	)
 	t.Equal(ovCount, 2)
 	t.Equal(ov.Len(), 2)
@@ -197,7 +196,7 @@ fun TestAdversarialLimitsAndColliders(t: ^testing.Test) {
 	// maxHullVertices limit (4 passes) vs limit+1 (5 fails)
 	let tetra: List[vecmath.Vec3] = [
 		vecmath.Vec3.New(0.0, 0.0, 0.0), vecmath.Vec3.New(1.0, 0.0, 0.0),
-		vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(0.0, 0.0, 1.0)
+		vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(0.0, 0.0, 1.0),
 	]
 	let tetraHull: Collider3d = .ConvexHull{ vertices: tetra }
 	match tetraHull.Validate(opts.limits) {
@@ -207,7 +206,7 @@ fun TestAdversarialLimitsAndColliders(t: ^testing.Test) {
 	let fiveVerts: List[vecmath.Vec3] = [
 		vecmath.Vec3.New(0.0, 0.0, 0.0), vecmath.Vec3.New(1.0, 0.0, 0.0),
 		vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(0.0, 0.0, 1.0),
-		vecmath.Vec3.New(1.0, 1.0, 1.0)
+		vecmath.Vec3.New(1.0, 1.0, 1.0),
 	]
 	let fiveHull: Collider3d = .ConvexHull{ vertices: fiveVerts }
 	match fiveHull.Validate(opts.limits) {
@@ -233,9 +232,9 @@ fun TestAdversarialLimitsAndColliders(t: ^testing.Test) {
 		.ConvexHull{
 			vertices: [
 				vecmath.Vec3.New(0.0, 0.0, 0.0), vecmath.Vec3.New(1.0, 0.0, 0.0),
-				vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(1.0, 1.0, 0.0)
+				vecmath.Vec3.New(0.0, 1.0, 0.0), vecmath.Vec3.New(1.0, 1.0, 0.0),
 			]
-		}
+		},
 	]
 	var bi: I64 = 0
 	for bi < badColliders.Len() {
@@ -318,7 +317,7 @@ fun TestAdversarialLimitsAndColliders(t: ^testing.Test) {
 		.Box{ halfExtents: vecmath.Vec3.New(0.5, 0.5, 0.5) },
 		vecmath.Vec3.Zero(),
 		vecmath.Mat3.Identity(),
-		defLim
+		defLim,
 	)
 	t.Assert(deg.hit)
 	t.Assert(IsFiniteVec3(deg.normal))

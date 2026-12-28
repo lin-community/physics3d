@@ -16,7 +16,7 @@ fun SupportWorld(
 	pos: vecmath.Vec3,
 	rotMat: vecmath.Mat3,
 	rotMatT: vecmath.Mat3,
-	dir: vecmath.Vec3
+	dir: vecmath.Vec3,
 ) -> vecmath.Vec3 {
 	let localDir = rotMatT.MulVec3(dir)
 	let localSup = collider.Support(localDir)
@@ -34,7 +34,7 @@ fun SupportMinkowski(
 	posB: vecmath.Vec3,
 	rotB: vecmath.Mat3,
 	rotBT: vecmath.Mat3,
-	dir: vecmath.Vec3
+	dir: vecmath.Vec3,
 ) -> SupportVertex {
 	let ptA = SupportWorld(colA, posA, rotA, rotAT, dir)
 	let ptB = SupportWorld(colB, posB, rotB, rotBT, -dir)
@@ -49,7 +49,7 @@ fun SupportWorldExpanded(
 	rotMat: vecmath.Mat3,
 	rotMatT: vecmath.Mat3,
 	extraRadius: F64,
-	dir: vecmath.Vec3
+	dir: vecmath.Vec3,
 ) -> vecmath.Vec3 {
 	let base = SupportWorld(collider, pos, rotMat, rotMatT, dir)
 	if extraRadius > 0.0 {

@@ -93,7 +93,7 @@ def SolverWorkspace {
 									-iz,
 									rAx,
 									rAy,
-									rAz
+									rAz,
 								)
 								ApplyImpulsePtr(
 									pDPx,
@@ -110,7 +110,7 @@ def SolverWorkspace {
 									iz,
 									rBx,
 									rBy,
-									rBz
+									rBz,
 								)
 							}
 						}
@@ -144,7 +144,7 @@ def SolverWorkspace {
 						b.rotation.x + 0.5 * dq.x,
 						b.rotation.y + 0.5 * dq.y,
 						b.rotation.z + 0.5 * dq.z,
-						b.rotation.w + 0.5 * dq.w
+						b.rotation.w + 0.5 * dq.w,
 					))
 					b.worldInvInertia = ComputeWorldInvInertia(b.localInvInertia, b.rotation)
 				}
@@ -163,7 +163,7 @@ fun ComputeEffMass(
 	invIB: vecmath.Mat3,
 	rA: vecmath.Vec3,
 	rB: vecmath.Vec3,
-	dir: vecmath.Vec3
+	dir: vecmath.Vec3,
 ) -> F64 {
 	let rAxD = rA.Cross(dir)
 	let rBxD = rB.Cross(dir)
@@ -190,7 +190,7 @@ unsafe fun ApplyImpulsePtr(
 	iz: F64,
 	rx: F64,
 	ry: F64,
-	rz: F64
+	rz: F64,
 ) {
 	// SAFETY: Caller guarantees `i` is in [0, bCount) and all pointers reference `fixed` SoA lists.
 	unsafe {

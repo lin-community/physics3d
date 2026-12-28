@@ -246,7 +246,7 @@ def Collider3d {
 				vecmath.Vec3.New(
 					if dir.x >= 0.0 { he.x } else { -he.x },
 					if dir.y >= 0.0 { he.y } else { -he.y },
-					if dir.z >= 0.0 { he.z } else { -he.z }
+					if dir.z >= 0.0 { he.z } else { -he.z },
 				)
 			}
 			.Capsule{ halfHeight; radius } => {

@@ -12,7 +12,7 @@ fun RayIntersectsAabbFast(
 	invDir: vecmath.Vec3,
 	dir: vecmath.Vec3,
 	box3: vecmath.Aabb3,
-	maxDist: F64
+	maxDist: F64,
 ) -> Bool {
 	var tMin: F64 = 0.0
 	var tMax = maxDist
@@ -98,7 +98,7 @@ fun RaycastExpandedBody(
 	origin: vecmath.Vec3,
 	unitDir: vecmath.Vec3,
 	maxDist: F64,
-	sweepRadius: F64
+	sweepRadius: F64,
 ) -> RaycastHit3d {
 	let q = SafeQuatNormalize(body.rotation)
 	let qInv = q.Conjugate()
@@ -142,7 +142,9 @@ fun RaycastExpandedBody(
 					}
 				}
 				// Exact check for rounded box corners/edges when sweeping a sphere
-				let distSq = localOrigin.Sub(vecmath.Aabb3.FromCenterHalfExtents(vecmath.Vec3.Zero(), he).ClosestPoint(localOrigin)).LenSq()
+				let distSq = localOrigin.Sub(vecmath.Aabb3
+					.FromCenterHalfExtents(vecmath.Vec3.Zero(), he)
+					.ClosestPoint(localOrigin)).LenSq()
 				if distSq <= sweepRadius * sweepRadius {
 					return RaycastHit3d{
 						hit: true
@@ -165,7 +167,7 @@ fun RaycastExpandedBody(
 			let cap = vecmath.Capsule3.New(
 				vecmath.Vec3.New(0.0, -halfHeight, 0.0),
 				vecmath.Vec3.New(0.0, halfHeight, 0.0),
-				r
+				r,
 			)
 			if cap.ContainsPoint(localOrigin) {
 				return RaycastHit3d{
@@ -205,7 +207,7 @@ fun GjkSweepExpanded(
 	origin: vecmath.Vec3,
 	unitDir: vecmath.Vec3,
 	maxDist: F64,
-	sweepRadius: F64
+	sweepRadius: F64,
 ) -> RaycastHit3d {
 	let rot = SafeQuatNormalize(body.rotation).ToMat3()
 	let rotT = rot.Transpose()
@@ -254,7 +256,7 @@ fun ClosestDistToExpandedCollider(
 	rot: vecmath.Mat3,
 	rotT: vecmath.Mat3,
 	extraRadius: F64,
-	point: vecmath.Vec3
+	point: vecmath.Vec3,
 ) -> struct(F64, vecmath.Vec3) {
 	match collider {
 		.Box{ halfExtents: he } => {
@@ -327,7 +329,7 @@ fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, max
 			1.0 / unitDir.z
 		} else {
 			0.0
-		}
+		},
 	)
 
 	var best = MissRaycastHit()
@@ -373,7 +375,7 @@ fun WorldSweepSphere(
 	origin: vecmath.Vec3,
 	radius: F64,
 	dir: vecmath.Vec3,
-	maxDistance: F64
+	maxDistance: F64,
 ) -> RaycastHit3d {
 	if !IsFiniteVec3(origin) || !IsFiniteVec3(dir) || !IsFiniteF64(radius) || radius < 0.0 ||
 			!IsFiniteF64(maxDistance) || maxDistance < 0.0 {
@@ -399,7 +401,7 @@ fun WorldSweepSphere(
 			1.0 / unitDir.z
 		} else {
 			0.0
-		}
+		},
 	)
 
 	var best = MissRaycastHit()
@@ -445,7 +447,7 @@ fun WorldOverlapAabb(
 	bvh: DynamicBvh3d,
 	queryAabb: vecmath.Aabb3,
 	limits: Physics3dLimits,
-	var out: List[BodyId3d]
+	var out: List[BodyId3d],
 ) -> I64 {
 	if !IsFiniteVec3(queryAabb.min) || !IsFiniteVec3(queryAabb.max) || bvh.root < 0 {
 		return 0

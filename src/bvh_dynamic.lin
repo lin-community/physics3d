@@ -1,6 +1,5 @@
 //! Flat-Arena dynamic AABB tree (SAH insertion + AVL rotations + fat predictive AABBs).
 
-import core.math
 import vecmath
 
 struct BvhNode3d {
@@ -416,7 +415,7 @@ def DynamicBvh3d {
 		tightAabb: vecmath.Aabb3,
 		displacement: vecmath.Vec3,
 		fatMargin: F64,
-		predictScale: F64
+		predictScale: F64,
 	) -> Bool {
 		if leafIdx < 0 || leafIdx as I64 >= self.nodes.Len() {
 			return false
@@ -471,7 +470,7 @@ def DynamicBvh3d {
 		bodies: List[Body3d],
 		var pairs: List[U64],
 		var stack: List[I32],
-		maxPairs: I64
+		maxPairs: I64,
 	) -> Unit ! Physics3dError {
 		pairs.Clear()
 		if self.root < 0 {

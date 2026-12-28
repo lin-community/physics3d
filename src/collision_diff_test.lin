@@ -42,12 +42,12 @@ fun TestDiffBvhVsBruteForce300Bodies(t: ^testing.Test) {
 		let pos = vecmath.Vec3.New(
 			DiffRange(var rng, -15.0, 15.0),
 			DiffRange(var rng, -15.0, 15.0),
-			DiffRange(var rng, -15.0, 15.0)
+			DiffRange(var rng, -15.0, 15.0),
 		)
 		let vel = vecmath.Vec3.New(
 			DiffRange(var rng, -3.0, 3.0),
 			DiffRange(var rng, -3.0, 3.0),
-			DiffRange(var rng, -3.0, 3.0)
+			DiffRange(var rng, -3.0, 3.0),
 		)
 		let col: Collider3d = if i % 3 == 0 {
 			.Sphere{ radius: DiffRange(var rng, 0.5, 1.5) }
@@ -56,7 +56,7 @@ fun TestDiffBvhVsBruteForce300Bodies(t: ^testing.Test) {
 				halfExtents: vecmath.Vec3.New(
 					DiffRange(var rng, 0.4, 1.3),
 					DiffRange(var rng, 0.4, 1.3),
-					DiffRange(var rng, 0.4, 1.3)
+					DiffRange(var rng, 0.4, 1.3),
 				)
 			}
 		} else {
@@ -169,15 +169,15 @@ fun TestDiffGjkEpaVsAnalytic500Cases(t: ^testing.Test) {
 			vecmath.Vec3.New(
 				DiffRange(var rng, -1.0, 1.0),
 				DiffRange(var rng, -1.0, 1.0),
-				DiffRange(var rng, -1.0, 1.0)
+				DiffRange(var rng, -1.0, 1.0),
 			),
-			vecmath.Vec3.UnitX()
+			vecmath.Vec3.UnitX(),
 		)
 		let dist = (rA + rB) * DiffRange(var rng, 0.25, 0.92)
 		let posA = vecmath.Vec3.New(
 			DiffRange(var rng, -2.0, 2.0),
 			DiffRange(var rng, -2.0, 2.0),
-			DiffRange(var rng, -2.0, 2.0)
+			DiffRange(var rng, -2.0, 2.0),
 		)
 		let posB = posA.Add(dir.Scale(dist))
 		let idMat = vecmath.Mat3.Identity()
@@ -215,13 +215,13 @@ fun TestDiffGjkEpaVsAnalytic500Cases(t: ^testing.Test) {
 		let he = vecmath.Vec3.New(
 			DiffRange(var rng, 0.5, 1.5),
 			DiffRange(var rng, 0.5, 1.5),
-			DiffRange(var rng, 0.5, 1.5)
+			DiffRange(var rng, 0.5, 1.5),
 		)
 		let rotB = DiffRandQuat(var rng).ToMat3()
 		let posB = vecmath.Vec3.New(
 			DiffRange(var rng, -1.0, 1.0),
 			DiffRange(var rng, -1.0, 1.0),
-			DiffRange(var rng, -1.0, 1.0)
+			DiffRange(var rng, -1.0, 1.0),
 		)
 		// Place sphere penetrating one of the 6 box faces clearly
 		let faceIdx = caseIdx % 6
@@ -251,7 +251,9 @@ fun TestDiffGjkEpaVsAnalytic500Cases(t: ^testing.Test) {
 		} else {
 			he.z
 		}
-		let posS = posB.Add(axis.Scale(sign * (faceHalf + rS - penTarget))).Add(uAxis.Scale(DiffRange(var rng, -uMax * 0.5, uMax * 0.5))).Add(vAxis.Scale(DiffRange(var rng, -vMax * 0.5, vMax * 0.5)))
+		let posS = posB.Add(axis.Scale(sign * (faceHalf + rS - penTarget)))
+			.Add(uAxis.Scale(DiffRange(var rng, -uMax * 0.5, uMax * 0.5)))
+			.Add(vAxis.Scale(DiffRange(var rng, -vMax * 0.5, vMax * 0.5)))
 
 		let analytic = CollideSphereBox(posS, rS, posB, rotB, rotB.Transpose(), he)
 		let gjk = CollideGjkEpa(
@@ -261,7 +263,7 @@ fun TestDiffGjkEpaVsAnalytic500Cases(t: ^testing.Test) {
 			.Box{ halfExtents: he },
 			posB,
 			rotB,
-			limits
+			limits,
 		)
 		t.Assert(analytic.hit)
 		if !gjk.hit {
@@ -292,7 +294,7 @@ fun TestDiffSolverSoaVsNaive(t: ^testing.Test) {
 	let iters: I64 = 8
 
 	var bodiesSoa: List[Body3d] = []
-	var bodiesRef: List[Body3d] = []
+	let bodiesRef: List[Body3d] = []
 	var i: I64 = 0
 	for i < bodyCount {
 		let isStatic = i == 0
@@ -316,12 +318,12 @@ fun TestDiffSolverSoaVsNaive(t: ^testing.Test) {
 			linearVelocity: vecmath.Vec3.New(
 				DiffRange(var rng, -2.0, 2.0),
 				DiffRange(var rng, -3.0, 1.0),
-				DiffRange(var rng, -2.0, 2.0)
+				DiffRange(var rng, -2.0, 2.0),
 			)
 			angularVelocity: vecmath.Vec3.New(
 				DiffRange(var rng, -1.0, 1.0),
 				DiffRange(var rng, -1.0, 1.0),
-				DiffRange(var rng, -1.0, 1.0)
+				DiffRange(var rng, -1.0, 1.0),
 			)
 			mass: mass
 			invMass: if isStatic { 0.0 } else { 1.0 / mass }
@@ -342,7 +344,7 @@ fun TestDiffSolverSoaVsNaive(t: ^testing.Test) {
 	}
 
 	var manifoldsSoa: List[ContactManifold3d] = []
-	var manifoldsRef: List[ContactManifold3d] = []
+	let manifoldsRef: List[ContactManifold3d] = []
 	var ci: I64 = 0
 	for ci < contactCount {
 		let ia = (ci % (bodyCount - 1)) as I32
@@ -351,12 +353,12 @@ fun TestDiffSolverSoaVsNaive(t: ^testing.Test) {
 		let bB = bodiesSoa[ib as I64]
 		let n = SafeNormalizeOr(
 			vecmath.Vec3.New(DiffRange(var rng, -1.0, 1.0), DiffRange(var rng, 0.2, 1.0), DiffRange(var rng, -1.0, 1.0)),
-			vecmath.Vec3.UnitY()
+			vecmath.Vec3.UnitY(),
 		)
 		let mid = bA.position.Add(bB.position).Scale(0.5)
 		var pts: Array[ContactPoint3d, 4] = [
 			DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint(),
-			DefaultContactPoint()
+			DefaultContactPoint(),
 		]
 		pts[0] = ContactPoint3d{
 			worldPointA: mid.Add(vecmath.Vec3.New(DiffRange(var rng, -0.2, 0.2), 0.0, DiffRange(var rng, -0.2, 0.2)))
@@ -472,7 +474,9 @@ fun TestDiffSolverSoaVsNaive(t: ^testing.Test) {
 			let rA = rAs[ci]
 			let rB = rBs[ci]
 			let n = ns[ci]
-			let vRel = bB.linearVelocity.Add(bB.angularVelocity.Cross(rB)).Sub(bA.linearVelocity.Add(bA.angularVelocity.Cross(rA)))
+			let vRel = bB.linearVelocity
+				.Add(bB.angularVelocity.Cross(rB))
+				.Sub(bA.linearVelocity.Add(bA.angularVelocity.Cross(rA)))
 			let vn = vRel.Dot(n)
 			let oldN = impNs[ci]
 			let newN = math.Max(0.0, oldN - (vn - biases[ci]) * effNs[ci])
@@ -485,7 +489,9 @@ fun TestDiffSolverSoaVsNaive(t: ^testing.Test) {
 				bB.linearVelocity = bB.linearVelocity.Add(imp.Scale(bB.invMass))
 				bB.angularVelocity = bB.angularVelocity.Add(bB.worldInvInertia.MulVec3(rB.Cross(imp)))
 			}
-			let fvRel = bB.linearVelocity.Add(bB.angularVelocity.Cross(rB)).Sub(bA.linearVelocity.Add(bA.angularVelocity.Cross(rA)))
+			let fvRel = bB.linearVelocity
+				.Add(bB.angularVelocity.Cross(rB))
+				.Sub(bA.linearVelocity.Add(bA.angularVelocity.Cross(rA)))
 			let oldT1 = impT1s[ci]
 			let oldT2 = impT2s[ci]
 			var newT1 = oldT1 - fvRel.Dot(t1s[ci]) * effT1s[ci]

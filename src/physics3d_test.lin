@@ -41,7 +41,7 @@ fun MakeCubeHull(half: F64) -> List[vecmath.Vec3] {
 		vecmath.Vec3.New(-half, -half, half),
 		vecmath.Vec3.New(half, -half, half),
 		vecmath.Vec3.New(half, half, half),
-		vecmath.Vec3.New(-half, half, half)
+		vecmath.Vec3.New(-half, half, half),
 	]
 }
 
@@ -406,7 +406,7 @@ fun TestSpatialQueriesAndHull(t: ^testing.Test) {
 	var hits: List[BodyId3d] = []
 	let cnt = w.OverlapAabb(
 		vecmath.Aabb3.New(vecmath.Vec3.New(-2.0, -2.0, -2.0), vecmath.Vec3.New(7.0, 2.0, 2.0)),
-		var hits
+		var hits,
 	)
 	t.Equal(cnt, 2)
 	t.Equal(hits.Len(), 2)

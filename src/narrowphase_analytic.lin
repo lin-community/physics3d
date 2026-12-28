@@ -73,7 +73,7 @@ fun CollideSphereBox(
 	posB: vecmath.Vec3,
 	rotB: vecmath.Mat3,
 	rotBT: vecmath.Mat3,
-	he: vecmath.Vec3
+	he: vecmath.Vec3,
 ) -> NarrowphaseResult {
 	let localS = rotBT.MulVec3(posS.Sub(posB))
 	let cx = ClampF64(localS.x, -he.x, he.x)
@@ -134,7 +134,7 @@ fun CollideCapsuleSphere(
 	hhC: F64,
 	rC: F64,
 	posS: vecmath.Vec3,
-	rS: F64
+	rS: F64,
 ) -> NarrowphaseResult {
 	let up = rotC.Col(1).Scale(hhC)
 	let p0 = posC.Sub(up)
@@ -163,7 +163,7 @@ fun CollideBoxBoxSat(
 	heA: vecmath.Vec3,
 	posB: vecmath.Vec3,
 	rotB: vecmath.Mat3,
-	heB: vecmath.Vec3
+	heB: vecmath.Vec3,
 ) -> NarrowphaseResult {
 	let t = posB.Sub(posA)
 	var minOverlap = P3D_F64_MAX

@@ -10,7 +10,7 @@ fun ClipPolygonHalfSpace(
 	var outPts: List[vecmath.Vec3],
 	var outIds: List[U64],
 	planePt: vecmath.Vec3,
-	planeNormal: vecmath.Vec3
+	planeNormal: vecmath.Vec3,
 ) {
 	outPts.Clear()
 	outIds.Clear()
@@ -52,7 +52,7 @@ fun ReduceManifoldToFour(
 	pts: List[vecmath.Vec3],
 	depths: List[F64],
 	ids: List[U64],
-	normal: vecmath.Vec3
+	normal: vecmath.Vec3,
 ) -> struct(Array[I64, 4], I32) {
 	let n = pts.Len()
 	if n <= 4 {
@@ -148,10 +148,10 @@ fun BuildContactManifold(
 	idB: BodyId3d,
 	bodyB: Body3d,
 	np: NarrowphaseResult,
-	slop: F64
+	slop: F64,
 ) -> ContactManifold3d {
 	var points: Array[ContactPoint3d, 4] = [
-		DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint()
+		DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint(), DefaultContactPoint(),
 	]
 	let qA = SafeQuatNormalize(bodyA.rotation)
 	let qB = SafeQuatNormalize(bodyB.rotation)
@@ -190,11 +190,11 @@ fun BuildContactManifold(
 							(if refIsA { 1u64 << 20u64 } else { 0u64 })
 
 						var bufA: List[vecmath.Vec3] = [
-							incFace.verts[0], incFace.verts[1], incFace.verts[2], incFace.verts[3]
+							incFace.verts[0], incFace.verts[1], incFace.verts[2], incFace.verts[3],
 						]
 						var idBufA: List[U64] = [
 							baseFeature | 0u64, baseFeature | 1u64, baseFeature | 2u64,
-							baseFeature | 3u64
+							baseFeature | 3u64,
 						]
 						var bufB: List[vecmath.Vec3] = []
 						var idBufB: List[U64] = []
@@ -208,7 +208,7 @@ fun BuildContactManifold(
 							var bufB,
 							var idBufB,
 							refFace.center.Sub(sideOffsetU),
-							refFace.uAxis
+							refFace.uAxis,
 						)
 						ClipPolygonHalfSpace(
 							bufB,
@@ -216,7 +216,7 @@ fun BuildContactManifold(
 							var bufA,
 							var idBufA,
 							refFace.center.Add(sideOffsetU),
-							-refFace.uAxis
+							-refFace.uAxis,
 						)
 						ClipPolygonHalfSpace(
 							bufA,
@@ -224,7 +224,7 @@ fun BuildContactManifold(
 							var bufB,
 							var idBufB,
 							refFace.center.Sub(sideOffsetV),
-							refFace.vAxis
+							refFace.vAxis,
 						)
 						ClipPolygonHalfSpace(
 							bufB,
@@ -232,7 +232,7 @@ fun BuildContactManifold(
 							var bufA,
 							var idBufA,
 							refFace.center.Add(sideOffsetV),
-							-refFace.vAxis
+							-refFace.vAxis,
 						)
 
 						let candPts: List[vecmath.Vec3] = []

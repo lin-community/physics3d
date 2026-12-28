@@ -368,7 +368,7 @@ def SolverWorkspace {
 								-iz,
 								*(pRAx + ci),
 								*(pRAy + ci),
-								*(pRAz + ci)
+								*(pRAz + ci),
 							)
 							ApplyImpulsePtr(
 								pVx,
@@ -385,7 +385,7 @@ def SolverWorkspace {
 								iz,
 								*(pRBx + ci),
 								*(pRBy + ci),
-								*(pRBz + ci)
+								*(pRBz + ci),
 							)
 						}
 						ci += 1
@@ -442,7 +442,7 @@ def SolverWorkspace {
 								-iz,
 								rAx,
 								rAy,
-								rAz
+								rAz,
 							)
 							ApplyImpulsePtr(pVx, pVy, pVz, pWx, pWy, pWz, pInvM, pInvI, ib, ix, iy, iz, rBx, rBy, rBz)
 						}
@@ -501,7 +501,7 @@ def SolverWorkspace {
 								-fiz,
 								rAx,
 								rAy,
-								rAz
+								rAz,
 							)
 							ApplyImpulsePtr(
 								pVx,
@@ -518,7 +518,7 @@ def SolverWorkspace {
 								fiz,
 								rBx,
 								rBy,
-								rBz
+								rBz,
 							)
 						}
 

@@ -49,7 +49,7 @@ fun PropagateIslandWake(
 	manifolds: List[ContactManifold3d],
 	var parent: List[I32],
 	var rank: List[I32],
-	var islandAwake: List[Bool]
+	var islandAwake: List[Bool],
 ) {
 	let n = bodies.Len()
 	parent.Clear()
@@ -148,7 +148,7 @@ fun UpdateIslandsSleep(
 	options: Physics3dOptions,
 	dt: F64,
 	var islandCanSleep: List[Bool],
-	var islandMinTimer: List[F64]
+	var islandMinTimer: List[F64],
 ) {
 	if !options.enableSleeping {
 		return

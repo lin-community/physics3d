@@ -1,6 +1,5 @@
 //! Deterministic 3D rigid-body simulation world (`World3d`).
 
-import core.math
 import vecmath
 
 /// Deterministic fixed-step 3D rigid-body physics world.
@@ -142,7 +141,7 @@ def World3d {
 		var self,
 		id: BodyId3d,
 		position: vecmath.Vec3,
-		rotation: vecmath.Quat
+		rotation: vecmath.Quat,
 	) -> Unit ! Physics3dError {
 		if !self.IsLiveBody(id) {
 			return .Err(Physics3dError.New(.InvalidBody, "invalid or removed body handle"))
@@ -170,7 +169,7 @@ def World3d {
 		var self,
 		id: BodyId3d,
 		impulse: vecmath.Vec3,
-		worldPoint: vecmath.Vec3
+		worldPoint: vecmath.Vec3,
 	) -> Unit ! Physics3dError {
 		if !self.IsLiveBody(id) {
 			return .Err(Physics3dError.New(.InvalidBody, "invalid or removed body handle"))
@@ -354,7 +353,7 @@ def World3d {
 					b.rotation.x + 0.5 * dtSec * dq.x,
 					b.rotation.y + 0.5 * dtSec * dq.y,
 					b.rotation.z + 0.5 * dtSec * dq.z,
-					b.rotation.w + 0.5 * dtSec * dq.w
+					b.rotation.w + 0.5 * dtSec * dq.w,
 				))
 				if !IsFiniteVec3(p) || !IsFiniteQuat(q) {
 					return .Err(Physics3dError.New(.NumericalInstability, "non-finite pose after integration"))
@@ -374,7 +373,7 @@ def World3d {
 			self.options.positionIterations,
 			self.options.baumgarteBeta,
 			self.options.penetrationSlop,
-			self.options.maxCorrectionSpeed * dtSec
+			self.options.maxCorrectionSpeed * dtSec,
 		)
 		self.solver.ApplyPositionCorrections(var self.bodies)
 
@@ -385,7 +384,7 @@ def World3d {
 			self.options,
 			dtSec,
 			var self.islandFlags,
-			var self.islandTimers
+			var self.islandTimers,
 		)
 		i = 0
 		for i < n {

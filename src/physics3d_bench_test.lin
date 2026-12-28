@@ -1,6 +1,5 @@
 @file:When(BuildTarget.IS_TEST)
 
-import core.math
 import std.testing
 import vecmath
 
@@ -41,18 +40,18 @@ fun BenchBroadphaseBvh200Bodies(b: ^testing.Bench) {
 			position: vecmath.Vec3.New(
 				BenchRange(var rng, -20.0, 20.0),
 				BenchRange(var rng, -20.0, 20.0),
-				BenchRange(var rng, -20.0, 20.0)
+				BenchRange(var rng, -20.0, 20.0),
 			)
 			linearVelocity: vecmath.Vec3.New(
 				BenchRange(var rng, -2.0, 2.0),
 				BenchRange(var rng, -2.0, 2.0),
-				BenchRange(var rng, -2.0, 2.0)
+				BenchRange(var rng, -2.0, 2.0),
 			)
 			mass: 1.0
 		})
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		var bi: I64 = 0
 		for bi < w.bodies.Len() {
 			let body = w.bodies[bi]
@@ -62,7 +61,7 @@ fun BenchBroadphaseBvh200Bodies(b: ^testing.Bench) {
 				tight,
 				body.linearVelocity.Scale(0.0166),
 				opts.fatAabbMargin,
-				opts.aabbPredictScale
+				opts.aabbPredictScale,
 			)
 			bi += 1
 		}
@@ -71,7 +70,7 @@ fun BenchBroadphaseBvh200Bodies(b: ^testing.Bench) {
 			.Err(e) => panic ("bench CollectPairs failed: " + e.ToString())
 		}
 		b.Keep(w.pairsScratch.Len())
-	})
+	}
 }
 
 @Bench
@@ -89,7 +88,7 @@ fun BenchGjkEpaConvexPairs500(b: ^testing.Bench) {
 			vecmath.Vec3.New(-0.5, -0.5, 0.5),
 			vecmath.Vec3.New(0.5, -0.5, 0.5),
 			vecmath.Vec3.New(0.5, 0.5, 0.5),
-			vecmath.Vec3.New(-0.5, 0.5, 0.5)
+			vecmath.Vec3.New(-0.5, 0.5, 0.5),
 		]
 	}
 	let rotsA: List[vecmath.Mat3] = []
@@ -97,21 +96,17 @@ fun BenchGjkEpaConvexPairs500(b: ^testing.Bench) {
 	let posBs: List[vecmath.Vec3] = []
 	var i: I64 = 0
 	for i < 500 {
-		rotsA.Push(vecmath.Quat.FromEuler(
-			BenchRange(var rng, -1.5, 1.5),
-			BenchRange(var rng, -1.5, 1.5),
-			BenchRange(var rng, -1.5, 1.5)
-		).ToMat3())
-		rotsB.Push(vecmath.Quat.FromEuler(
-			BenchRange(var rng, -1.5, 1.5),
-			BenchRange(var rng, -1.5, 1.5),
-			BenchRange(var rng, -1.5, 1.5)
-		).ToMat3())
+		rotsA.Push(vecmath.Quat
+			.FromEuler(BenchRange(var rng, -1.5, 1.5), BenchRange(var rng, -1.5, 1.5), BenchRange(var rng, -1.5, 1.5))
+			.ToMat3())
+		rotsB.Push(vecmath.Quat
+			.FromEuler(BenchRange(var rng, -1.5, 1.5), BenchRange(var rng, -1.5, 1.5), BenchRange(var rng, -1.5, 1.5))
+			.ToMat3())
 		posBs.Push(vecmath.Vec3.New(BenchRange(var rng, -0.6, 0.6), BenchRange(var rng, -0.6, 0.6), BenchRange(var rng, -0.6, 0.6)))
 		i += 1
 	}
 	let origin = vecmath.Vec3.Zero()
-	b.Iter(() => {
+	b.Iter { =>
 		var hitSum: I64 = 0
 		var k: I64 = 0
 		for k < 500 {
@@ -126,7 +121,7 @@ fun BenchGjkEpaConvexPairs500(b: ^testing.Bench) {
 			k += 1
 		}
 		b.Keep(hitSum)
-	})
+	}
 }
 
 @Bench
@@ -157,13 +152,13 @@ fun BenchWorldStepStack50Boxes(b: ^testing.Bench) {
 		})
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		match w.Step(1.0 / 60.0) {
 			.Ok(_) => {}
 			.Err(e) => panic ("bench Step failed: " + e.ToString())
 		}
 		b.Keep(w.ManifoldCount())
-	})
+	}
 }
 
 @Bench
@@ -183,7 +178,7 @@ fun BenchRaycastWorld500Rays(b: ^testing.Bench) {
 			position: vecmath.Vec3.New(
 				BenchRange(var rng, -18.0, 18.0),
 				BenchRange(var rng, -18.0, 18.0),
-				BenchRange(var rng, -18.0, 18.0)
+				BenchRange(var rng, -18.0, 18.0),
 			)
 		})
 		i += 1
@@ -194,17 +189,17 @@ fun BenchRaycastWorld500Rays(b: ^testing.Bench) {
 		let orig = vecmath.Vec3.New(
 			BenchRange(var rng, -20.0, 20.0),
 			BenchRange(var rng, -20.0, 20.0),
-			BenchRange(var rng, -20.0, 20.0)
+			BenchRange(var rng, -20.0, 20.0),
 		)
 		let dir = vecmath.Vec3.New(
 			BenchRange(var rng, -1.0, 1.0),
 			BenchRange(var rng, -1.0, 1.0),
-			BenchRange(var rng, -1.0, 1.0)
+			BenchRange(var rng, -1.0, 1.0),
 		)
 		rays.Push(vecmath.Ray3.New(orig, dir))
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		var hitSum: I64 = 0
 		var r: I64 = 0
 		for r < 500 {
@@ -214,5 +209,5 @@ fun BenchRaycastWorld500Rays(b: ^testing.Bench) {
 			r += 1
 		}
 		b.Keep(hitSum)
-	})
+	}
 }

@@ -18,7 +18,7 @@ fun ComputeBoxInvInertia(he: vecmath.Vec3, mass: F64) -> vecmath.Mat3 {
 	vecmath.Mat3.Scale(vecmath.Vec3.New(
 		if ixx > P3D_EPS { 1.0 / ixx } else { 0.0 },
 		if iyy > P3D_EPS { 1.0 / iyy } else { 0.0 },
-		if izz > P3D_EPS { 1.0 / izz } else { 0.0 }
+		if izz > P3D_EPS { 1.0 / izz } else { 0.0 },
 	))
 }
 
