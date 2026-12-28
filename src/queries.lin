@@ -334,12 +334,29 @@ fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, max
 
 	var best = MissRaycastHit()
 	var bestDist = maxDistance
-	let stack: List[I32] = []
-	stack.Push(bvh.root)
-	for stack.Len() > 0 {
-		let idx = match stack.Pop() {
-			.Some(v) => v
-			.None => break
+	var stackArr: Array[I32, 64] = Array.Zero()
+	var sp: I64 = 1
+	stackArr[0] = bvh.root
+	var overflowStack: ?List[I32] = .None
+	for sp > 0 ||
+			(match overflowStack {
+			.Some(ov) => ov.Len() > 0
+			.None => false
+		}) {
+		var idx: I32 = 0
+		if sp > 0 {
+			sp -= 1
+			idx = stackArr[sp]
+		} else {
+			match overflowStack {
+				.Some(ov) => {
+					idx = match ov.Pop() {
+						.Some(v) => v
+						.None => break
+					}
+				}
+				.None => break
+			}
 		}
 		let node = bvh.nodes[idx as I64]
 		if !RayIntersectsAabbFast(ray.origin, invDir, unitDir, node.aabb, bestDist) {
@@ -361,8 +378,30 @@ fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, max
 				bestDist = h.distance
 			}
 		} else {
-			stack.Push(node.left)
-			stack.Push(node.right)
+			if sp < 64 {
+				stackArr[sp] = node.left
+				sp += 1
+			} else {
+				match overflowStack {
+					.Some(ov) => ov.Push(node.left)
+					.None => {
+						let ov: List[I32] = [node.left]
+						overflowStack = .Some(ov)
+					}
+				}
+			}
+			if sp < 64 {
+				stackArr[sp] = node.right
+				sp += 1
+			} else {
+				match overflowStack {
+					.Some(ov) => ov.Push(node.right)
+					.None => {
+						let ov: List[I32] = [node.right]
+						overflowStack = .Some(ov)
+					}
+				}
+			}
 		}
 	}
 	best
@@ -406,12 +445,29 @@ fun WorldSweepSphere(
 
 	var best = MissRaycastHit()
 	var bestDist = maxDistance
-	let stack: List[I32] = []
-	stack.Push(bvh.root)
-	for stack.Len() > 0 {
-		let idx = match stack.Pop() {
-			.Some(v) => v
-			.None => break
+	var stackArr: Array[I32, 64] = Array.Zero()
+	var sp: I64 = 1
+	stackArr[0] = bvh.root
+	var overflowStack: ?List[I32] = .None
+	for sp > 0 ||
+			(match overflowStack {
+			.Some(ov) => ov.Len() > 0
+			.None => false
+		}) {
+		var idx: I32 = 0
+		if sp > 0 {
+			sp -= 1
+			idx = stackArr[sp]
+		} else {
+			match overflowStack {
+				.Some(ov) => {
+					idx = match ov.Pop() {
+						.Some(v) => v
+						.None => break
+					}
+				}
+				.None => break
+			}
 		}
 		let node = bvh.nodes[idx as I64]
 		let expanded = node.aabb.Expand(radius)
@@ -434,8 +490,30 @@ fun WorldSweepSphere(
 				bestDist = h.distance
 			}
 		} else {
-			stack.Push(node.left)
-			stack.Push(node.right)
+			if sp < 64 {
+				stackArr[sp] = node.left
+				sp += 1
+			} else {
+				match overflowStack {
+					.Some(ov) => ov.Push(node.left)
+					.None => {
+						let ov: List[I32] = [node.left]
+						overflowStack = .Some(ov)
+					}
+				}
+			}
+			if sp < 64 {
+				stackArr[sp] = node.right
+				sp += 1
+			} else {
+				match overflowStack {
+					.Some(ov) => ov.Push(node.right)
+					.None => {
+						let ov: List[I32] = [node.right]
+						overflowStack = .Some(ov)
+					}
+				}
+			}
 		}
 	}
 	best
@@ -457,12 +535,30 @@ fun WorldOverlapAabb(
 	}
 	var added: I64 = 0
 	let maxRes = limits.maxOverlapResults
-	let stack: List[I32] = []
-	stack.Push(bvh.root)
-	for stack.Len() > 0 && added < maxRes {
-		let idx = match stack.Pop() {
-			.Some(v) => v
-			.None => break
+	var stackArr: Array[I32, 64] = Array.Zero()
+	var sp: I64 = 1
+	stackArr[0] = bvh.root
+	var overflowStack: ?List[I32] = .None
+	for (sp > 0 ||
+			(match overflowStack {
+			.Some(ov) => ov.Len() > 0
+			.None => false
+		})) &&
+			added < maxRes {
+		var idx: I32 = 0
+		if sp > 0 {
+			sp -= 1
+			idx = stackArr[sp]
+		} else {
+			match overflowStack {
+				.Some(ov) => {
+					idx = match ov.Pop() {
+						.Some(v) => v
+						.None => break
+					}
+				}
+				.None => break
+			}
 		}
 		let node = bvh.nodes[idx as I64]
 		if !node.aabb.Intersects(queryAabb) {
@@ -483,8 +579,30 @@ fun WorldOverlapAabb(
 				added += 1
 			}
 		} else {
-			stack.Push(node.left)
-			stack.Push(node.right)
+			if sp < 64 {
+				stackArr[sp] = node.left
+				sp += 1
+			} else {
+				match overflowStack {
+					.Some(ov) => ov.Push(node.left)
+					.None => {
+						let ov: List[I32] = [node.left]
+						overflowStack = .Some(ov)
+					}
+				}
+			}
+			if sp < 64 {
+				stackArr[sp] = node.right
+				sp += 1
+			} else {
+				match overflowStack {
+					.Some(ov) => ov.Push(node.right)
+					.None => {
+						let ov: List[I32] = [node.right]
+						overflowStack = .Some(ov)
+					}
+				}
+			}
 		}
 	}
 	added

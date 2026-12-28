@@ -320,10 +320,10 @@ fun CollideGjkEpa(
 		return MissNarrowphase()
 	}
 
-	// Build initial EPA polytope: if GJK simplex has a degenerate/boundary face,
-	// seed a 6-vertex octahedron around the dominant axis so the origin is strictly interior.
-	let verts: List[SupportVertex] = []
-	let faces: List[EpaFace] = []
+	// Build initial EPA polytope with tight initial capacities to avoid over-allocating per pair.
+	// Note: typical convex pairs terminate in <= 16-24 vertices and <= 32-48 faces.
+	let verts: List[SupportVertex] = List[SupportVertex].WithCapacity(24)
+	let faces: List[EpaFace] = List[EpaFace].WithCapacity(48)
 	var useOctahedron = count < 4
 	if !useOctahedron {
 		let v0 = s0.point
@@ -331,18 +331,18 @@ fun CollideGjkEpa(
 		let v2 = s2.point
 		let v3 = s3.point
 		let tetCentroid = v0.Add(v1).Add(v2).Add(v3).Scale(0.25)
-		let tmpVerts: List[SupportVertex] = [s0, s1, s2, s3]
-		let f0 = MakeEpaFaceOutward(tmpVerts, 0, 1, 2, tetCentroid)
-		let f1 = MakeEpaFaceOutward(tmpVerts, 0, 3, 1, tetCentroid)
-		let f2 = MakeEpaFaceOutward(tmpVerts, 0, 2, 3, tetCentroid)
-		let f3 = MakeEpaFaceOutward(tmpVerts, 1, 3, 2, tetCentroid)
+		verts.Push(s0)
+		verts.Push(s1)
+		verts.Push(s2)
+		verts.Push(s3)
+		let f0 = MakeEpaFaceOutward(verts, 0, 1, 2, tetCentroid)
+		let f1 = MakeEpaFaceOutward(verts, 0, 3, 1, tetCentroid)
+		let f2 = MakeEpaFaceOutward(verts, 0, 2, 3, tetCentroid)
+		let f3 = MakeEpaFaceOutward(verts, 1, 3, 2, tetCentroid)
 		if f0.dist <= 1e-6 || f1.dist <= 1e-6 || f2.dist <= 1e-6 || f3.dist <= 1e-6 {
+			verts.Clear()
 			useOctahedron = true
 		} else {
-			verts.Push(s0)
-			verts.Push(s1)
-			verts.Push(s2)
-			verts.Push(s3)
 			faces.Push(f0)
 			faces.Push(f1)
 			faces.Push(f2)
@@ -404,7 +404,7 @@ fun CollideGjkEpa(
 			}
 		}
 	}
-	var edges: List[EpaEdge] = []
+	var edges: List[EpaEdge] = List[EpaEdge].WithCapacity(24)
 
 	var bestFace = faces[0]
 	var epaIter: I64 = 0
