@@ -1,15 +1,17 @@
 # physics3d
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin (`[pure]`), deterministic 3D rigid-body physics engine depending only on `lin-community/vecmath`.
 
 ## Features
 
 - **Dynamic SAH BVH Broadphase**: Flat-Arena tree with Surface Area Heuristic insertion, AVL balancing, predictive fat AABBs, and lexicographically sorted deterministic pair collection.
-- **Convex Narrowphase**: Analytic fast paths (`Sphere-Sphere`, `Sphere-Box`, `Capsule-Sphere`), face-biased SAT `Box-Box`, and general **GJK + EPA** supporting `Sphere`, `Box`, `Capsule`, and `ConvexHull` with degenerate simplex and octahedron EPA fallbacks.
+- **Convex Narrowphase**: Analytic fast paths (`Sphere-Sphere`, `Sphere-Box`, `Capsule-Sphere`), face-biased SAT `Box-Box`, and general **GJK + EPA** supporting `Sphere`, `Box`, `Capsule`, and `ConvexHull` with degenerate simplex and octahedron EPA fallbacks and tight initial EPA capacities.
 - **4-Point Contact Manifolds & Warm Starting**: Sutherland-Hodgman face clipping for `Box-Box`, area-maximizing 4-point reduction, deterministic `featureId` encoding, and persistent impulse warm starting.
 - **`@NoGC` SoA Sequential Impulse Solver**: Reusable Structure-of-Arrays workspace with `fixed` raw-pointer loops, isotropic Coulomb friction cone clamping, and Baumgarte pseudo-position correction (no restitution energy injection on resting stacks).
 - **Island Sleeping**: Flat-array Union-Find contact islands (static/kinematic bodies never merge islands) with cascading wake propagation.
-- **Read-Only Spatial Queries**: BVH-accelerated `Raycast`, `SweepSphere`, and `OverlapAabb` (concurrently safe under `--race`).
+- **Read-Only Spatial Queries**: BVH-accelerated `Raycast`, `SweepSphere`, and `OverlapAabb` using stack-allocated BVH query traversal (concurrently safe under `--race`).
 - **Pre-Alloc Safety Budgets**: Configurable `Physics3dLimits` validated before allocating or iterating, structured `Physics3dError` diagnostics, and finite-value guards across every entry point.
 
 ## Installation
@@ -18,8 +20,10 @@ Add `physics3d` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/physics3d" = ">=0.1.1"
+"lin-community/physics3d" = "0.1.2"
 ```
+
+Requires Lin `>=0.22.0`.
 
 ## Quick Start
 
@@ -66,7 +70,7 @@ fun Example() -> Unit ! physics3d.Physics3dError {
 
 ## Performance Baselines
 
-Measured with `lin bench 0.21.3` (`aarch64-macos`, `samples=5`, `warmup=50ms`, `time=200ms`):
+Historical baseline measured with `lin bench 0.21.3` (`aarch64-macos`, `samples=5`, `warmup=50ms`, `time=200ms`), prior to the stack-allocated BVH query traversal and tight EPA initial capacity optimizations:
 
 | Benchmark | Median | Variance | Allocs/op |
 | :--- | :---: | :---: | :---: |
@@ -75,7 +79,7 @@ Measured with `lin bench 0.21.3` (`aarch64-macos`, `samples=5`, `warmup=50ms`, `
 | `BenchWorldStepStack50Boxes` | `1.8 ms` | `±1.0%` | `40.0 KB / 730` |
 | `BenchRaycastWorld500Rays` | `2.3 ms` | `±0.8%` | `41.6 KB / 1332` |
 
-`BenchBroadphaseBvh200Bodies` achieves `0 B / 0` allocations within the soft target. Reusing EPA polytope and read-only BVH query scratch buffers (zero-alloc narrowphase and raycast paths) is tracked as a future v0.2 optimization target.
+`BenchBroadphaseBvh200Bodies` achieves `0 B / 0` allocations within the soft target. Read-only BVH query traversal now uses stack-allocated scratch state; full EPA polytope buffer reuse (zero-alloc narrowphase) is tracked as a future v0.2 optimization target.
 
 ## Known Limitations
 

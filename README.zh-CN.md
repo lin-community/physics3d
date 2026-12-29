@@ -1,15 +1,17 @@
 # physics3d
 
+[English](README.md) | 简体中文
+
 纯 Lin（`[pure]`）、确定性 3D 刚体物理引擎，仅依赖 `lin-community/vecmath`。
 
 ## 特性
 
 - **动态 SAH BVH 宽相**：扁平 Arena 树，支持表面积启发式（SAH）插入、AVL 旋转平衡、预测性胖 AABB 更新与字典序确定性 Pair 收集。
-- **凸体窄相**：`Sphere-Sphere` / `Sphere-Box` / `Capsule-Sphere` 解析快路径、面向堆叠偏置的 SAT `Box-Box`，以及支持 `Sphere` / `Box` / `Capsule` / `ConvexHull` 的通用 **GJK + EPA**（含退化单纯形与八面体 EPA 初始化回退）。
+- **凸体窄相**：`Sphere-Sphere` / `Sphere-Box` / `Capsule-Sphere` 解析快路径、面向堆叠偏置的 SAT `Box-Box`，以及支持 `Sphere` / `Box` / `Capsule` / `ConvexHull` 的通用 **GJK + EPA**（含退化单纯形、八面体 EPA 初始化回退与紧凑的初始 EPA 容量）。
 - **4 点接触流形与 Warm Starting**：`Box-Box` Sutherland-Hodgman 面裁剪、面积最大化 4 点缩减、确定性 `featureId` 编码与跨帧冲量热启动。
 - **`@NoGC` SoA 顺序冲量求解器**：可复用 SoA 工作区 + `fixed` 原始指针紧循环、各向同性库仑摩擦圆锥钳制，以及不向静止堆叠注入弹性反弹能量的 Baumgarte 伪位置修正。
 - **睡眠岛（Island Sleeping）**：扁平数组 Union-Find 接触岛（Static / Kinematic 不合并岛屿），支持级联唤醒传播。
-- **只读空间查询**：BVH 加速的 `Raycast`、`SweepSphere`、`OverlapAabb`（零状态变异，`--race` 并发安全）。
+- **只读空间查询**：采用栈分配遍历的 BVH 加速 `Raycast`、`SweepSphere`、`OverlapAabb`（零状态变异，`--race` 并发安全）。
 - **分配前硬预算**：可配置 `Physics3dLimits` 预校验、结构化 `Physics3dError` 错误与全入口有限值保护。
 
 ## 安装
@@ -18,8 +20,10 @@
 
 ```toml
 [dependencies]
-"lin-community/physics3d" = ">=0.1.1"
+"lin-community/physics3d" = "0.1.2"
 ```
+
+要求 Lin `>=0.22.0`。
 
 ## 快速开始
 
@@ -66,7 +70,7 @@ fun Example() -> Unit ! physics3d.Physics3dError {
 
 ## Performance Baselines（性能基准）
 
-实测环境：`lin bench 0.21.3`（`aarch64-macos`，`samples=5`，`warmup=50ms`，`time=200ms`）：
+历史基线，实测环境：`lin bench 0.21.3`（`aarch64-macos`，`samples=5`，`warmup=50ms`，`time=200ms`），早于栈分配 BVH 查询遍历与紧凑 EPA 初始容量优化：
 
 | 基准函数 | Median | 波动 | Allocs/op |
 | :--- | :---: | :---: | :---: |
@@ -75,7 +79,7 @@ fun Example() -> Unit ! physics3d.Physics3dError {
 | `BenchWorldStepStack50Boxes` | `1.8 ms` | `±1.0%` | `40.0 KB / 730` |
 | `BenchRaycastWorld500Rays` | `2.3 ms` | `±0.8%` | `41.6 KB / 1332` |
 
-`BenchBroadphaseBvh200Bodies` 已达成 `0 B / 0` 零分配并落在参考目标内。EPA 多面体与 BVH 查询临时缓冲池化（实现窄相与射线零分配）将作为后续 v0.2 优化目标。
+`BenchBroadphaseBvh200Bodies` 已达成 `0 B / 0` 零分配并落在参考目标内。只读 BVH 查询遍历已改用栈分配状态；EPA 多面体缓冲池化（实现窄相零分配）将作为后续 v0.2 优化目标。
 
 ## Known Limitations（已知限制）
 
