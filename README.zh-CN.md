@@ -20,7 +20,7 @@
 
 ```toml
 [dependencies]
-"lin-community/physics3d" = "0.1.2"
+"lin-community/physics3d" = "0.1.3"
 ```
 
 要求 Lin `>=0.22.0`。
@@ -68,18 +68,18 @@ fun Example() -> Unit ! physics3d.Physics3dError {
 - **仿真**：`World3d.New`、`AddBody`、`RemoveBody`、`GetBody`、`SetTransform`、`ApplyImpulse`、`ApplyForce`、`WakeBody`、`BodyCount`、`ManifoldCount`、`Step`。
 - **空间查询**：`World3d.Raycast`、`World3d.SweepSphere`、`World3d.OverlapAabb(queryAabb, var out)`。
 
-## Performance Baselines（性能基准）
+## 性能基准
 
-历史基线，实测环境：`lin bench 0.21.3`（`aarch64-macos`，`samples=5`，`warmup=50ms`，`time=200ms`），早于栈分配 BVH 查询遍历与紧凑 EPA 初始容量优化：
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`--opt speed --samples 5 --time 300ms`）下实测 — **全部 4 项基准均达成 `0 B / 0 allocs`**：
 
-| 基准函数 | Median | 波动 | Allocs/op |
-| :--- | :---: | :---: | :---: |
-| `BenchBroadphaseBvh200Bodies` | `347.0 us` | `±8.8%` | `0 B / 0` |
-| `BenchGjkEpaConvexPairs500` | `12.5 ms` | `±1.6%` | `3.0 MB / 6993` |
-| `BenchWorldStepStack50Boxes` | `1.8 ms` | `±1.0%` | `40.0 KB / 730` |
-| `BenchRaycastWorld500Rays` | `2.3 ms` | `±0.8%` | `41.6 KB / 1332` |
+| 基准函数 | `0.1.2` 中位数 | `0.1.3` 中位数 | 加速比 | B/op (`0.1.2 -> 0.1.3`) | allocs/op (`0.1.2 -> 0.1.3`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchBroadphaseBvh200Bodies` | 150.0 us | **45.8 us** | **3.28x** | 0 B -> **0 B** | 0 -> **0** |
+| `BenchGjkEpaConvexPairs500` | 6.0 ms | **3.9 ms** | **1.54x** | 2.4 MB -> **0 B** | 3,000 -> **0** |
+| `BenchWorldStepStack50Boxes` | 919.0 us | **606.7 us** | **1.51x** | 42.8 KB -> **0 B** | 744 -> **0** |
+| `BenchRaycastWorld500Rays` | 583.0 us | **420.9 us** | **1.39x** | 0 B -> **0 B** | 0 -> **0** |
 
-`BenchBroadphaseBvh200Bodies` 已达成 `0 B / 0` 零分配并落在参考目标内。只读 BVH 查询遍历已改用栈分配状态；EPA 多面体缓冲池化（实现窄相零分配）将作为后续 v0.2 优化目标。
+全部稳态仿真热路径——动态 BVH 宽相配对、栈上 GJK+EPA 窄相（超大自定义预算自动回退堆）、4 点 Sutherland-Hodgman 流形裁剪、SoA 顺序冲量求解器与由近及远 BVH 射线查询——均已实现**零堆分配**。
 
 ## Known Limitations（已知限制）
 

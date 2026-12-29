@@ -181,21 +181,33 @@ def Collider3d {
 
 	/// Computes the tight world-space AABB for transform `(position, rotation)`.
 	pub fun ComputeWorldAabb(self, position: vecmath.Vec3, rotation: vecmath.Quat) -> vecmath.Aabb3 {
-		let q = SafeQuatNormalize(rotation)
 		match self {
 			.Sphere{ radius } => {
-				let he = vecmath.Vec3.Splat(radius)
-				vecmath.Aabb3.FromCenterHalfExtents(position, he)
+				vecmath.Aabb3{
+					min: vecmath.Vec3.New(position.x - radius, position.y - radius, position.z - radius)
+					max: vecmath.Vec3.New(position.x + radius, position.y + radius, position.z + radius)
+				}
 			}
 			.Box{ halfExtents: he } => {
-				let r = q.ToMat3()
+				if rotation.x == 0.0 && rotation.y == 0.0 && rotation.z == 0.0 {
+					return vecmath.Aabb3{
+						min: vecmath.Vec3.New(position.x - he.x, position.y - he.y, position.z - he.z)
+						max: vecmath.Vec3.New(position.x + he.x, position.y + he.y, position.z + he.z)
+					}
+				}
+				let q = SafeQuatNormalize(rotation)
+				let r = QuatToMat3Unit(q)
 				let ax = math.Abs(r.m[0]) * he.x + math.Abs(r.m[3]) * he.y + math.Abs(r.m[6]) * he.z
 				let ay = math.Abs(r.m[1]) * he.x + math.Abs(r.m[4]) * he.y + math.Abs(r.m[7]) * he.z
 				let az = math.Abs(r.m[2]) * he.x + math.Abs(r.m[5]) * he.y + math.Abs(r.m[8]) * he.z
-				vecmath.Aabb3.FromCenterHalfExtents(position, vecmath.Vec3.New(ax, ay, az))
+				vecmath.Aabb3{
+					min: vecmath.Vec3.New(position.x - ax, position.y - ay, position.z - az)
+					max: vecmath.Vec3.New(position.x + ax, position.y + ay, position.z + az)
+				}
 			}
 			.Capsule{ halfHeight; radius } => {
-				let axis = q.RotateVec3(vecmath.Vec3.New(0.0, halfHeight, 0.0))
+				let q = SafeQuatNormalize(rotation)
+				let axis = QuatRotateUnit(q, vecmath.Vec3.New(0.0, halfHeight, 0.0))
 				let p0 = position.Sub(axis)
 				let p1 = position.Add(axis)
 				let rVec = vecmath.Vec3.Splat(radius)
@@ -205,7 +217,8 @@ def Collider3d {
 				if vertices.Len() == 0 {
 					return vecmath.Aabb3.New(position, position)
 				}
-				let r = q.ToMat3()
+				let q = SafeQuatNormalize(rotation)
+				let r = QuatToMat3Unit(q)
 				let first = r.MulVec3(vertices[0]).Add(position)
 				var lo = first
 				var hi = first

@@ -156,21 +156,25 @@ def Physics3dOptions {
 	}
 }
 
+@Inline
 @NoGC
 fun IsFiniteF64(x: F64) -> Bool {
-	x == x && x >= -P3D_F64_MAX && x <= P3D_F64_MAX
+	x - x == 0.0
 }
 
+@Inline
 @NoGC
 fun IsFiniteVec3(v: vecmath.Vec3) -> Bool {
-	IsFiniteF64(v.x) && IsFiniteF64(v.y) && IsFiniteF64(v.z)
+	v.x - v.x + (v.y - v.y) + (v.z - v.z) == 0.0
 }
 
+@Inline
 @NoGC
 fun IsFiniteQuat(q: vecmath.Quat) -> Bool {
-	IsFiniteF64(q.x) && IsFiniteF64(q.y) && IsFiniteF64(q.z) && IsFiniteF64(q.w)
+	q.x - q.x + (q.y - q.y) + (q.z - q.z) + (q.w - q.w) == 0.0
 }
 
+@Inline
 @NoGC
 fun ClampF64(x: F64, lo: F64, hi: F64) -> F64 {
 	if x < lo {
@@ -182,26 +186,65 @@ fun ClampF64(x: F64, lo: F64, hi: F64) -> F64 {
 	}
 }
 
+@Inline
 @NoGC
 fun SafeQuatNormalize(q: vecmath.Quat) -> vecmath.Quat {
-	if !IsFiniteQuat(q) {
-		return vecmath.Quat.Identity()
+	let lsq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+	if math.Abs(lsq - 1.0) <= 1e-12 {
+		return q
 	}
-	let lsq = q.LenSq()
-	if !(lsq >= 1e-12) || !IsFiniteF64(lsq) {
+	if !IsFiniteQuat(q) || !(lsq >= 1e-12) || !IsFiniteF64(lsq) {
 		return vecmath.Quat.Identity()
 	}
 	let inv = 1.0 / math.Sqrt(lsq)
 	vecmath.Quat.New(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
 }
 
+@Inline
+@NoGC
+fun QuatRotateUnit(q: vecmath.Quat, v: vecmath.Vec3) -> vecmath.Vec3 {
+	let ux = q.x
+	let uy = q.y
+	let uz = q.z
+	let tx = 2.0 * (uy * v.z - uz * v.y)
+	let ty = 2.0 * (uz * v.x - ux * v.z)
+	let tz = 2.0 * (ux * v.y - uy * v.x)
+	vecmath.Vec3.New(
+		v.x + q.w * tx + (uy * tz - uz * ty),
+		v.y + q.w * ty + (uz * tx - ux * tz),
+		v.z + q.w * tz + (ux * ty - uy * tx),
+	)
+}
+
+@Inline
+@NoGC
+fun QuatToMat3Unit(q: vecmath.Quat) -> vecmath.Mat3 {
+	let xx = q.x * q.x
+	let yy = q.y * q.y
+	let zz = q.z * q.z
+	let xy = q.x * q.y
+	let xz = q.x * q.z
+	let yz = q.y * q.z
+	let wx = q.w * q.x
+	let wy = q.w * q.y
+	let wz = q.w * q.z
+	vecmath.Mat3{
+		m: [
+			1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 2.0 * (xy - wz),
+			1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 2.0 * (xz + wy), 2.0 * (yz - wx),
+			1.0 - 2.0 * (xx + yy),
+		]
+	}
+}
+
+@Inline
 @NoGC
 fun SafeNormalizeOr(v: vecmath.Vec3, fallback: vecmath.Vec3) -> vecmath.Vec3 {
-	if !IsFiniteVec3(v) {
-		return fallback
+	let lsq = v.x * v.x + v.y * v.y + v.z * v.z
+	if math.Abs(lsq - 1.0) <= 1e-12 {
+		return v
 	}
-	let lsq = v.LenSq()
-	if !(lsq > P3D_LEN_SQ_EPS) || !IsFiniteF64(lsq) {
+	if !IsFiniteVec3(v) || !(lsq > P3D_LEN_SQ_EPS) || !IsFiniteF64(lsq) {
 		return fallback
 	}
 	let inv = 1.0 / math.Sqrt(lsq)
@@ -250,7 +293,7 @@ fun Mat3TransformVec3(m: vecmath.Mat3, v: vecmath.Vec3) -> vecmath.Vec3 {
 
 @NoGC
 fun ComputeWorldInvInertia(localInv: vecmath.Mat3, rot: vecmath.Quat) -> vecmath.Mat3 {
-	let r = rot.ToMat3()
+	let r = QuatToMat3Unit(SafeQuatNormalize(rot))
 	r.Mul(localInv).Mul(r.Transpose())
 }
 

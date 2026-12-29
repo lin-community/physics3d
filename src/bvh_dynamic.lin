@@ -420,7 +420,10 @@ def DynamicBvh3d {
 		if leafIdx < 0 || leafIdx as I64 >= self.nodes.Len() {
 			return false
 		}
-		if self.nodes[leafIdx as I64].aabb.ContainsAabb(tightAabb) {
+		let fatAabb = self.nodes[leafIdx as I64].aabb
+		if fatAabb.min.x <= tightAabb.min.x && fatAabb.min.y <= tightAabb.min.y &&
+				fatAabb.min.z <= tightAabb.min.z && fatAabb.max.x >= tightAabb.max.x &&
+				fatAabb.max.y >= tightAabb.max.y && fatAabb.max.z >= tightAabb.max.z {
 			return false
 		}
 		self.RemoveLeaf(leafIdx)
@@ -438,16 +441,39 @@ def DynamicBvh3d {
 		if self.root < 0 || maxResults <= 0 {
 			return 0
 		}
-		let stack: List[I32] = []
-		stack.Push(self.root)
+		let qMinX = query.min.x
+		let qMinY = query.min.y
+		let qMinZ = query.min.z
+		let qMaxX = query.max.x
+		let qMaxY = query.max.y
+		let qMaxZ = query.max.z
+		var stackArr: Array[I32, 64] = Array.Zero()
+		var sp: I64 = 1
+		stackArr[0] = self.root
+		var overflow: ?List[I32] = .None
+		var hasOverflow = false
 		var count: I64 = 0
-		for stack.Len() > 0 {
-			let idx = match stack.Pop() {
-				.Some(v) => v
-				.None => break
+		for sp > 0 || hasOverflow {
+			var idx: I32 = 0
+			if sp > 0 {
+				sp -= 1
+				idx = stackArr[sp]
+			} else {
+				match overflow {
+					.Some(ov) => {
+						idx = match ov.Pop() {
+							.Some(v) => v
+							.None => break
+						}
+						hasOverflow = ov.Len() > 0
+					}
+					.None => break
+				}
 			}
 			let node = self.nodes[idx as I64]
-			if !node.aabb.Intersects(query) {
+			let a = node.aabb
+			if a.max.x < qMinX || a.min.x > qMaxX || a.max.y < qMinY || a.min.y > qMaxY ||
+					a.max.z < qMinZ || a.min.z > qMaxZ {
 				continue
 			}
 			if BvhIsLeaf(node) {
@@ -457,8 +483,38 @@ def DynamicBvh3d {
 					return count
 				}
 			} else {
-				stack.Push(node.left)
-				stack.Push(node.right)
+				if sp < 64 {
+					stackArr[sp] = node.left
+					sp += 1
+				} else {
+					match overflow {
+						.Some(ov) => {
+							ov.Push(node.left)
+							hasOverflow = true
+						}
+						.None => {
+							let ov: List[I32] = [node.left]
+							overflow = .Some(ov)
+							hasOverflow = true
+						}
+					}
+				}
+				if sp < 64 {
+					stackArr[sp] = node.right
+					sp += 1
+				} else {
+					match overflow {
+						.Some(ov) => {
+							ov.Push(node.right)
+							hasOverflow = true
+						}
+						.None => {
+							let ov: List[I32] = [node.right]
+							overflow = .Some(ov)
+							hasOverflow = true
+						}
+					}
+				}
 			}
 		}
 		count
@@ -477,6 +533,7 @@ def DynamicBvh3d {
 			return .Ok(.())
 		}
 		let bodyLen = bodies.Len()
+		var stackArr: Array[I32, 64] = Array.Zero()
 		var i: I64 = 0
 		for i < bodyLen {
 			let b = bodies[i]
@@ -484,21 +541,35 @@ def DynamicBvh3d {
 				i += 1
 				continue
 			}
-			// Only query from awake non-static bodies or check all pairs where other > i
 			let bIsStatic = match b.bodyType {
 				.Static => true
 				_ => false
 			}
+			let bInactive = bIsStatic || b.sleeping
 			let qAabb = self.nodes[b.bvhNode as I64].aabb
+			let qMinX = qAabb.min.x
+			let qMinY = qAabb.min.y
+			let qMinZ = qAabb.min.z
+			let qMaxX = qAabb.max.x
+			let qMaxY = qAabb.max.y
+			let qMaxZ = qAabb.max.z
 			stack.Clear()
-			stack.Push(self.root)
-			for stack.Len() > 0 {
-				let idx = match stack.Pop() {
-					.Some(v) => v
-					.None => break
+			var sp: I64 = 1
+			stackArr[0] = self.root
+			for sp > 0 || stack.Len() > 0 {
+				let idx = if sp > 0 {
+					sp -= 1
+					stackArr[sp]
+				} else {
+					match stack.Pop() {
+						.Some(v) => v
+						.None => break
+					}
 				}
 				let node = self.nodes[idx as I64]
-				if !node.aabb.Intersects(qAabb) {
+				let a = node.aabb
+				if a.max.x < qMinX || a.min.x > qMaxX || a.max.y < qMinY || a.min.y > qMaxY ||
+						a.max.z < qMinZ || a.min.z > qMaxZ {
 					continue
 				}
 				if BvhIsLeaf(node) {
@@ -514,10 +585,7 @@ def DynamicBvh3d {
 						.Static => true
 						_ => false
 					}
-					if bIsStatic && oIsStatic {
-						continue
-					}
-					if (bIsStatic || b.sleeping) && (oIsStatic || ob.sleeping) {
+					if (bIsStatic && oIsStatic) || (bInactive && (oIsStatic || ob.sleeping)) {
 						continue
 					}
 					if pairs.Len() >= maxPairs {
@@ -525,8 +593,18 @@ def DynamicBvh3d {
 					}
 					pairs.Push(PackPairKey(i as I32, otherIdx as I32))
 				} else {
-					stack.Push(node.left)
-					stack.Push(node.right)
+					if sp < 64 {
+						stackArr[sp] = node.left
+						sp += 1
+					} else {
+						stack.Push(node.left)
+					}
+					if sp < 64 {
+						stackArr[sp] = node.right
+						sp += 1
+					} else {
+						stack.Push(node.right)
+					}
 				}
 			}
 			i += 1

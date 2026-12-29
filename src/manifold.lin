@@ -3,58 +3,64 @@
 import core.math
 import vecmath
 
-/// Clips a polygon (up to 8 vertices) against half-space `dot(p - planePt, planeNormal) >= 0`.
-fun ClipPolygonHalfSpace(
-	inPts: List[vecmath.Vec3],
-	inIds: List[U64],
-	var outPts: List[vecmath.Vec3],
-	var outIds: List[U64],
+/// Clips a polygon (up to 8 vertices in stack arrays) against half-space `dot(p - planePt, planeNormal) >= 0`.
+@NoGC
+fun ClipPolygonHalfSpaceArr(
+	inPts: Array[vecmath.Vec3, 8],
+	inIds: Array[U64, 8],
+	inLen: I64,
+	var outPts: Array[vecmath.Vec3, 8],
+	var outIds: Array[U64, 8],
 	planePt: vecmath.Vec3,
 	planeNormal: vecmath.Vec3,
-) {
-	outPts.Clear()
-	outIds.Clear()
-	let n = inPts.Len()
-	if n == 0 {
-		return
+) -> I64 {
+	if inLen <= 0 {
+		return 0
 	}
-	var prev = inPts[n - 1]
-	var prevId = inIds[n - 1]
+	var outLen: I64 = 0
+	var prev = inPts[inLen - 1]
+	var prevId = inIds[inLen - 1]
 	var prevDist = prev.Sub(planePt).Dot(planeNormal)
 	var i: I64 = 0
-	for i < n {
+	for i < inLen {
 		let cur = inPts[i]
 		let curId = inIds[i]
 		let curDist = cur.Sub(planePt).Dot(planeNormal)
 		if curDist >= 0.0 {
-			if prevDist < 0.0 {
+			if prevDist < 0.0 && outLen < 8 {
 				let t = prevDist / (prevDist - curDist)
-				outPts.Push(prev.Add(cur.Sub(prev).Scale(t)))
-				outIds.Push(prevId ^ (curId << 1u64))
+				outPts[outLen] = prev.Add(cur.Sub(prev).Scale(t))
+				outIds[outLen] = prevId ^ (curId << 1u64)
+				outLen += 1
 			}
-			outPts.Push(cur)
-			outIds.Push(curId)
-		} else if prevDist >= 0.0 {
+			if outLen < 8 {
+				outPts[outLen] = cur
+				outIds[outLen] = curId
+				outLen += 1
+			}
+		} else if prevDist >= 0.0 && outLen < 8 {
 			let t = prevDist / (prevDist - curDist)
-			outPts.Push(prev.Add(cur.Sub(prev).Scale(t)))
-			outIds.Push(curId ^ (prevId << 1u64))
+			outPts[outLen] = prev.Add(cur.Sub(prev).Scale(t))
+			outIds[outLen] = curId ^ (prevId << 1u64)
+			outLen += 1
 		}
 		prev = cur
 		prevId = curId
 		prevDist = curDist
 		i += 1
 	}
+	outLen
 }
 
-/// Area-maximizing 4-point contact reduction (deepest -> farthest -> max triangle -> max quad).
+/// Area-maximizing 4-point contact reduction (deepest -> farthest -> max triangle -> max quad) on stack arrays.
 @NoGC
-fun ReduceManifoldToFour(
-	pts: List[vecmath.Vec3],
-	depths: List[F64],
-	ids: List[U64],
+fun ReduceManifoldToFourArr(
+	pts: Array[vecmath.Vec3, 8],
+	depths: Array[F64, 8],
+	ids: Array[U64, 8],
+	n: I64,
 	normal: vecmath.Vec3,
 ) -> struct(Array[I64, 4], I32) {
-	let n = pts.Len()
 	if n <= 4 {
 		var idx: Array[I64, 4] = [0, 0, 0, 0]
 		var k: I64 = 0
@@ -141,7 +147,8 @@ fun ReduceManifoldToFour(
 	.([i0, i1, i2, i3], 4)
 }
 
-/// Builds a 1-to-4-point contact manifold between two colliding bodies.
+/// Builds a 1-to-4-point contact manifold between two colliding bodies (zero heap allocation).
+@NoGC
 fun BuildContactManifold(
 	idA: BodyId3d,
 	bodyA: Body3d,
@@ -160,7 +167,7 @@ fun BuildContactManifold(
 	let friction = math.Sqrt(math.Max(0.0, bodyA.friction) * math.Max(0.0, bodyB.friction))
 	let restitution = math.Max(0.0, math.Max(bodyA.restitution, bodyB.restitution))
 
-	// Try 4-point Sutherland-Hodgman face clipping for Box-Box face contacts
+	// Try 4-point Sutherland-Hodgman face clipping for Box-Box face contacts (stack-only, @NoGC)
 	var clippedCount: I32 = 0
 	var useBoxClip = false
 	match bodyA.collider {
@@ -169,8 +176,8 @@ fun BuildContactManifold(
 				.Box{ halfExtents: heB } => {
 					if np.satAxis >= 0 && np.satAxis < 6 {
 						useBoxClip = true
-						let rotA = qA.ToMat3()
-						let rotB = qB.ToMat3()
+						let rotA = QuatToMat3Unit(qA)
+						let rotB = QuatToMat3Unit(qB)
 						let refIsA = np.satAxis < 3
 						let refFace = if refIsA {
 							GetBoxFace(heA, bodyA.position, rotA, np.normal)
@@ -189,70 +196,82 @@ fun BuildContactManifold(
 							((if incFace.sign > 0 { 1u64 } else { 0u64 }) << 7u64) |
 							(if refIsA { 1u64 << 20u64 } else { 0u64 })
 
-						var bufA: List[vecmath.Vec3] = [
+						let zeroV = vecmath.Vec3.Zero()
+						var bufA: Array[vecmath.Vec3, 8] = [
 							incFace.verts[0], incFace.verts[1], incFace.verts[2], incFace.verts[3],
+							zeroV, zeroV, zeroV, zeroV,
 						]
-						var idBufA: List[U64] = [
+						var idBufA: Array[U64, 8] = [
 							baseFeature | 0u64, baseFeature | 1u64, baseFeature | 2u64,
-							baseFeature | 3u64,
+							baseFeature | 3u64, 0u64, 0u64, 0u64, 0u64,
 						]
-						var bufB: List[vecmath.Vec3] = []
-						var idBufB: List[U64] = []
+						var bufB: Array[vecmath.Vec3, 8] = [
+							zeroV, zeroV, zeroV, zeroV, zeroV, zeroV, zeroV, zeroV,
+						]
+						var idBufB: Array[U64, 8] = Array.Zero()
 
 						// Clip against 4 side planes of reference face
 						let sideOffsetU = refFace.uAxis.Scale(refFace.uHalf)
 						let sideOffsetV = refFace.vAxis.Scale(refFace.vHalf)
-						ClipPolygonHalfSpace(
+						var lenB = ClipPolygonHalfSpaceArr(
 							bufA,
 							idBufA,
+							4,
 							var bufB,
 							var idBufB,
 							refFace.center.Sub(sideOffsetU),
 							refFace.uAxis,
 						)
-						ClipPolygonHalfSpace(
+						var lenA = ClipPolygonHalfSpaceArr(
 							bufB,
 							idBufB,
+							lenB,
 							var bufA,
 							var idBufA,
 							refFace.center.Add(sideOffsetU),
 							-refFace.uAxis,
 						)
-						ClipPolygonHalfSpace(
+						lenB = ClipPolygonHalfSpaceArr(
 							bufA,
 							idBufA,
+							lenA,
 							var bufB,
 							var idBufB,
 							refFace.center.Sub(sideOffsetV),
 							refFace.vAxis,
 						)
-						ClipPolygonHalfSpace(
+						lenA = ClipPolygonHalfSpaceArr(
 							bufB,
 							idBufB,
+							lenB,
 							var bufA,
 							var idBufA,
 							refFace.center.Add(sideOffsetV),
 							-refFace.vAxis,
 						)
 
-						let candPts: List[vecmath.Vec3] = []
-						let candDepths: List[F64] = []
-						let candIds: List[U64] = []
+						var candPts: Array[vecmath.Vec3, 8] = [
+							zeroV, zeroV, zeroV, zeroV, zeroV, zeroV, zeroV, zeroV,
+						]
+						var candDepths: Array[F64, 8] = Array.Zero()
+						var candIds: Array[U64, 8] = Array.Zero()
+						var candLen: I64 = 0
+						let maxSep = slop * 2.0 + 1e-4
 						var ci: I64 = 0
-						for ci < bufA.Len() {
+						for ci < lenA {
 							let p = bufA[ci]
 							let sep = p.Sub(refFace.center).Dot(refFace.normal)
-							if sep <= slop * 2.0 + 1e-4 {
-								let pen = math.Max(0.0, -sep)
-								candPts.Push(p)
-								candDepths.Push(pen)
-								candIds.Push(idBufA[ci])
+							if sep <= maxSep {
+								candPts[candLen] = p
+								candDepths[candLen] = if -sep > 0.0 { -sep } else { 0.0 }
+								candIds[candLen] = idBufA[ci]
+								candLen += 1
 							}
 							ci += 1
 						}
 
-						if candPts.Len() > 0 {
-							let reduced = ReduceManifoldToFour(candPts, candDepths, candIds, refFace.normal)
+						if candLen > 0 {
+							let reduced = ReduceManifoldToFourArr(candPts, candDepths, candIds, candLen, refFace.normal)
 							let sel = reduced.0
 							clippedCount = reduced.1
 							var k: I32 = 0
@@ -266,8 +285,8 @@ fun BuildContactManifold(
 								points[k as I64] = ContactPoint3d{
 									worldPointA: wpA
 									worldPointB: wpB
-									localPointA: qAInv.RotateVec3(wpA.Sub(bodyA.position))
-									localPointB: qBInv.RotateVec3(wpB.Sub(bodyB.position))
+									localPointA: QuatRotateUnit(qAInv, wpA.Sub(bodyA.position))
+									localPointB: QuatRotateUnit(qBInv, wpB.Sub(bodyB.position))
 									penetration: pen
 									normalImpulse: 0.0
 									tangentImpulse1: 0.0
@@ -290,8 +309,8 @@ fun BuildContactManifold(
 		points[0] = ContactPoint3d{
 			worldPointA: np.pointA
 			worldPointB: np.pointB
-			localPointA: qAInv.RotateVec3(np.pointA.Sub(bodyA.position))
-			localPointB: qBInv.RotateVec3(np.pointB.Sub(bodyB.position))
+			localPointA: QuatRotateUnit(qAInv, np.pointA.Sub(bodyA.position))
+			localPointB: QuatRotateUnit(qBInv, np.pointB.Sub(bodyB.position))
 			penetration: math.Max(0.0, np.penetration)
 			normalImpulse: 0.0
 			tangentImpulse1: 0.0

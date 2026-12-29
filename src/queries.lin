@@ -6,6 +6,89 @@ import core.math
 import vecmath
 
 /// Fast slab intersection test between a ray segment `[0, maxDist]` and an `Aabb3`.
+/// Returns entry distance (`>= 0.0`) on hit, or `-1.0` on miss.
+@NoGC
+@Inline
+fun RayAabbHitDist(
+	ox: F64,
+	oy: F64,
+	oz: F64,
+	ix: F64,
+	iy: F64,
+	iz: F64,
+	hasX: Bool,
+	hasY: Bool,
+	hasZ: Bool,
+	box3: vecmath.Aabb3,
+	maxDist: F64,
+) -> F64 {
+	var tMin: F64 = 0.0
+	var tMax = maxDist
+
+	if !hasX {
+		if ox < box3.min.x || ox > box3.max.x {
+			return -1.0
+		}
+	} else {
+		let a = (box3.min.x - ox) * ix
+		let b = (box3.max.x - ox) * ix
+		let lo = if a < b { a } else { b }
+		let hi = if a < b { b } else { a }
+		if lo > tMin {
+			tMin = lo
+		}
+		if hi < tMax {
+			tMax = hi
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+
+	if !hasY {
+		if oy < box3.min.y || oy > box3.max.y {
+			return -1.0
+		}
+	} else {
+		let a = (box3.min.y - oy) * iy
+		let b = (box3.max.y - oy) * iy
+		let lo = if a < b { a } else { b }
+		let hi = if a < b { b } else { a }
+		if lo > tMin {
+			tMin = lo
+		}
+		if hi < tMax {
+			tMax = hi
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+
+	if !hasZ {
+		if oz < box3.min.z || oz > box3.max.z {
+			return -1.0
+		}
+	} else {
+		let a = (box3.min.z - oz) * iz
+		let b = (box3.max.z - oz) * iz
+		let lo = if a < b { a } else { b }
+		let hi = if a < b { b } else { a }
+		if lo > tMin {
+			tMin = lo
+		}
+		if hi < tMax {
+			tMax = hi
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+
+	if tMax >= 0.0 { tMin } else { -1.0 }
+}
+
+/// Fast slab intersection test between a ray segment `[0, maxDist]` and an `Aabb3`.
 @NoGC
 fun RayIntersectsAabbFast(
 	origin: vecmath.Vec3,
@@ -14,79 +97,19 @@ fun RayIntersectsAabbFast(
 	box3: vecmath.Aabb3,
 	maxDist: F64,
 ) -> Bool {
-	var tMin: F64 = 0.0
-	var tMax = maxDist
-
-	if math.Abs(dir.x) <= 1e-15 {
-		if origin.x < box3.min.x || origin.x > box3.max.x {
-			return false
-		}
-	} else {
-		var t1 = (box3.min.x - origin.x) * invDir.x
-		var t2 = (box3.max.x - origin.x) * invDir.x
-		if t1 > t2 {
-			let tmp = t1
-			t1 = t2
-			t2 = tmp
-		}
-		if t1 > tMin {
-			tMin = t1
-		}
-		if t2 < tMax {
-			tMax = t2
-		}
-		if tMin > tMax {
-			return false
-		}
-	}
-
-	if math.Abs(dir.y) <= 1e-15 {
-		if origin.y < box3.min.y || origin.y > box3.max.y {
-			return false
-		}
-	} else {
-		var t1 = (box3.min.y - origin.y) * invDir.y
-		var t2 = (box3.max.y - origin.y) * invDir.y
-		if t1 > t2 {
-			let tmp = t1
-			t1 = t2
-			t2 = tmp
-		}
-		if t1 > tMin {
-			tMin = t1
-		}
-		if t2 < tMax {
-			tMax = t2
-		}
-		if tMin > tMax {
-			return false
-		}
-	}
-
-	if math.Abs(dir.z) <= 1e-15 {
-		if origin.z < box3.min.z || origin.z > box3.max.z {
-			return false
-		}
-	} else {
-		var t1 = (box3.min.z - origin.z) * invDir.z
-		var t2 = (box3.max.z - origin.z) * invDir.z
-		if t1 > t2 {
-			let tmp = t1
-			t1 = t2
-			t2 = tmp
-		}
-		if t1 > tMin {
-			tMin = t1
-		}
-		if t2 < tMax {
-			tMax = t2
-		}
-		if tMin > tMax {
-			return false
-		}
-	}
-
-	tMax >= 0.0
+	RayAabbHitDist(
+		origin.x,
+		origin.y,
+		origin.z,
+		invDir.x,
+		invDir.y,
+		invDir.z,
+		math.Abs(dir.x) > 1e-15,
+		math.Abs(dir.y) > 1e-15,
+		math.Abs(dir.z) > 1e-15,
+		box3,
+		maxDist,
+	) >= 0.0
 }
 
 /// Intersects a ray `[origin, origin + unitDir * maxDist]` against a single collider
@@ -100,24 +123,13 @@ fun RaycastExpandedBody(
 	maxDist: F64,
 	sweepRadius: F64,
 ) -> RaycastHit3d {
-	let q = SafeQuatNormalize(body.rotation)
-	let qInv = q.Conjugate()
-	let localOrigin = qInv.RotateVec3(origin.Sub(body.position))
-	let localDir = qInv.RotateVec3(unitDir)
-	let localRay = vecmath.Ray3{ origin: localOrigin; dir: localDir }
-
-	var localHit = vecmath.RayHit3{
-		hit: false
-		distance: 0.0
-		point: vecmath.Vec3.Zero()
-		normal: vecmath.Vec3.Zero()
-	}
-
 	match body.collider {
 		.Sphere{ radius } => {
+			// Spheres are rotationally symmetric: direct world-space quadratic without quaternion rotation.
 			let r = radius + sweepRadius
-			let sph = vecmath.BoundingSphere.New(vecmath.Vec3.Zero(), r)
-			if localOrigin.LenSq() <= r * r {
+			let oc = origin.Sub(body.position)
+			let c = oc.Dot(oc) - r * r
+			if c <= 0.0 {
 				return RaycastHit3d{
 					hit: true
 					bodyId: bodyId
@@ -126,43 +138,157 @@ fun RaycastExpandedBody(
 					normal: -unitDir
 				}
 			}
-			localHit = localRay.IntersectSphere(sph)
+			let b = oc.Dot(unitDir)
+			if b > 0.0 {
+				return MissRaycastHit()
+			}
+			let disc = b * b - c
+			if disc < 0.0 {
+				return MissRaycastHit()
+			}
+			let t = -b - math.Sqrt(disc)
+			if t < 0.0 || t > maxDist {
+				return MissRaycastHit()
+			}
+			let worldPt = origin.Add(unitDir.Scale(t))
+			let worldNormal = if r > 1e-15 {
+				worldPt.Sub(body.position).Scale(1.0 / r)
+			} else {
+				-unitDir
+			}
+			return RaycastHit3d{
+				hit: true
+				bodyId: bodyId
+				distance: t
+				point: worldPt
+				normal: worldNormal
+			}
 		}
 		.Box{ halfExtents: he } => {
-			let expHe = vecmath.Vec3.New(he.x + sweepRadius, he.y + sweepRadius, he.z + sweepRadius)
-			let aabb = vecmath.Aabb3.FromCenterHalfExtents(vecmath.Vec3.Zero(), expHe)
-			if aabb.ContainsPoint(localOrigin) {
-				if sweepRadius <= 0.0 {
-					return RaycastHit3d{
-						hit: true
-						bodyId: bodyId
-						distance: 0.0
-						point: origin
-						normal: -unitDir
-					}
-				}
-				// Exact check for rounded box corners/edges when sweeping a sphere
-				let distSq = localOrigin.Sub(vecmath.Aabb3
-					.FromCenterHalfExtents(vecmath.Vec3.Zero(), he)
-					.ClosestPoint(localOrigin)).LenSq()
-				if distSq <= sweepRadius * sweepRadius {
-					return RaycastHit3d{
-						hit: true
-						bodyId: bodyId
-						distance: 0.0
-						point: origin
-						normal: -unitDir
-					}
-				}
-			}
+			let q = SafeQuatNormalize(body.rotation)
+			let qInv = q.Conjugate()
+			let lo = QuatRotateUnit(qInv, origin.Sub(body.position))
+			let ld = QuatRotateUnit(qInv, unitDir)
 			if sweepRadius <= 0.0 {
-				localHit = localRay.IntersectAabb(aabb)
-			} else {
-				// Conservative GJK raycast for exact rounded OBB + sphere sweep
-				return GjkSweepExpanded(bodyId, body, origin, unitDir, maxDist, sweepRadius)
+				if math.Abs(lo.x) <= he.x && math.Abs(lo.y) <= he.y && math.Abs(lo.z) <= he.z {
+					return RaycastHit3d{
+						hit: true
+						bodyId: bodyId
+						distance: 0.0
+						point: origin
+						normal: -unitDir
+					}
+				}
+				var tMin: F64 = 0.0
+				var tMax = maxDist
+				var hitAxis: I64 = -1
+				var hitSign: F64 = 0.0
+				if math.Abs(ld.x) <= 1e-15 {
+					if lo.x < -he.x || lo.x > he.x {
+						return MissRaycastHit()
+					}
+				} else {
+					let inv = 1.0 / ld.x
+					let t1 = ((if inv >= 0.0 { -he.x } else { he.x }) - lo.x) * inv
+					let t2 = ((if inv >= 0.0 { he.x } else { -he.x }) - lo.x) * inv
+					if t1 > tMin {
+						tMin = t1
+						hitAxis = 0
+						hitSign = if inv >= 0.0 { -1.0 } else { 1.0 }
+					}
+					if t2 < tMax {
+						tMax = t2
+					}
+					if tMin > tMax {
+						return MissRaycastHit()
+					}
+				}
+				if math.Abs(ld.y) <= 1e-15 {
+					if lo.y < -he.y || lo.y > he.y {
+						return MissRaycastHit()
+					}
+				} else {
+					let inv = 1.0 / ld.y
+					let t1 = ((if inv >= 0.0 { -he.y } else { he.y }) - lo.y) * inv
+					let t2 = ((if inv >= 0.0 { he.y } else { -he.y }) - lo.y) * inv
+					if t1 > tMin {
+						tMin = t1
+						hitAxis = 1
+						hitSign = if inv >= 0.0 { -1.0 } else { 1.0 }
+					}
+					if t2 < tMax {
+						tMax = t2
+					}
+					if tMin > tMax {
+						return MissRaycastHit()
+					}
+				}
+				if math.Abs(ld.z) <= 1e-15 {
+					if lo.z < -he.z || lo.z > he.z {
+						return MissRaycastHit()
+					}
+				} else {
+					let inv = 1.0 / ld.z
+					let t1 = ((if inv >= 0.0 { -he.z } else { he.z }) - lo.z) * inv
+					let t2 = ((if inv >= 0.0 { he.z } else { -he.z }) - lo.z) * inv
+					if t1 > tMin {
+						tMin = t1
+						hitAxis = 2
+						hitSign = if inv >= 0.0 { -1.0 } else { 1.0 }
+					}
+					if t2 < tMax {
+						tMax = t2
+					}
+					if tMin > tMax {
+						return MissRaycastHit()
+					}
+				}
+				let localN = if hitAxis == 0 {
+					vecmath.Vec3.New(hitSign, 0.0, 0.0)
+				} else if hitAxis == 1 {
+					vecmath.Vec3.New(0.0, hitSign, 0.0)
+				} else if hitAxis == 2 {
+					vecmath.Vec3.New(0.0, 0.0, hitSign)
+				} else {
+					-ld
+				}
+				let worldPt = origin.Add(unitDir.Scale(tMin))
+				let worldNormal = SafeNormalizeOr(QuatRotateUnit(q, localN), -unitDir)
+				return RaycastHit3d{
+					hit: true
+					bodyId: bodyId
+					distance: tMin
+					point: worldPt
+					normal: worldNormal
+				}
 			}
+			// Sphere sweep against OBB
+			let expHe = vecmath.Vec3.New(he.x + sweepRadius, he.y + sweepRadius, he.z + sweepRadius)
+			if math.Abs(lo.x) <= expHe.x && math.Abs(lo.y) <= expHe.y && math.Abs(lo.z) <= expHe.z {
+				let cx = ClampF64(lo.x, -he.x, he.x)
+				let cy = ClampF64(lo.y, -he.y, he.y)
+				let cz = ClampF64(lo.z, -he.z, he.z)
+				let dx = lo.x - cx
+				let dy = lo.y - cy
+				let dz = lo.z - cz
+				if dx * dx + dy * dy + dz * dz <= sweepRadius * sweepRadius {
+					return RaycastHit3d{
+						hit: true
+						bodyId: bodyId
+						distance: 0.0
+						point: origin
+						normal: -unitDir
+					}
+				}
+			}
+			return GjkSweepExpanded(bodyId, body, origin, unitDir, maxDist, sweepRadius)
 		}
 		.Capsule{ halfHeight; radius } => {
+			let q = SafeQuatNormalize(body.rotation)
+			let qInv = q.Conjugate()
+			let localOrigin = QuatRotateUnit(qInv, origin.Sub(body.position))
+			let localDir = QuatRotateUnit(qInv, unitDir)
+			let localRay = vecmath.Ray3{ origin: localOrigin; dir: localDir }
 			let r = radius + sweepRadius
 			let cap = vecmath.Capsule3.New(
 				vecmath.Vec3.New(0.0, -halfHeight, 0.0),
@@ -178,24 +304,23 @@ fun RaycastExpandedBody(
 					normal: -unitDir
 				}
 			}
-			localHit = localRay.IntersectCapsule(cap)
+			let localHit = localRay.IntersectCapsule(cap)
+			if !localHit.hit || localHit.distance > maxDist || localHit.distance < 0.0 {
+				return MissRaycastHit()
+			}
+			let worldPt = QuatRotateUnit(q, localHit.point).Add(body.position)
+			let worldNormal = SafeNormalizeOr(QuatRotateUnit(q, localHit.normal), -unitDir)
+			return RaycastHit3d{
+				hit: true
+				bodyId: bodyId
+				distance: localHit.distance
+				point: worldPt
+				normal: worldNormal
+			}
 		}
 		_ => {
 			return GjkSweepExpanded(bodyId, body, origin, unitDir, maxDist, sweepRadius)
 		}
-	}
-
-	if !localHit.hit || localHit.distance > maxDist || localHit.distance < 0.0 {
-		return MissRaycastHit()
-	}
-	let worldPt = q.RotateVec3(localHit.point).Add(body.position)
-	let worldNormal = SafeNormalizeOr(q.RotateVec3(localHit.normal), -unitDir)
-	RaycastHit3d{
-		hit: true
-		bodyId: bodyId
-		distance: localHit.distance
-		point: worldPt
-		normal: worldNormal
 	}
 }
 
@@ -304,7 +429,7 @@ fun ClosestDistToExpandedCollider(
 	}
 }
 
-/// BVH-accelerated read-only raycast across all live bodies.
+/// BVH-accelerated read-only raycast across all live bodies (front-to-back child ordering).
 fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, maxDistance: F64) -> RaycastHit3d {
 	if !IsFiniteVec3(ray.origin) || !IsFiniteVec3(ray.dir) || !IsFiniteF64(maxDistance) || maxDistance < 0.0 {
 		return MissRaycastHit()
@@ -314,38 +439,49 @@ fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, max
 		return MissRaycastHit()
 	}
 	let unitDir = ray.dir.Scale(1.0 / math.Sqrt(dLenSq))
-	let invDir = vecmath.Vec3.New(
-		if math.Abs(unitDir.x) > 1e-15 {
-			1.0 / unitDir.x
-		} else {
-			0.0
-		},
-		if math.Abs(unitDir.y) > 1e-15 {
-			1.0 / unitDir.y
-		} else {
-			0.0
-		},
-		if math.Abs(unitDir.z) > 1e-15 {
-			1.0 / unitDir.z
-		} else {
-			0.0
-		},
+	let hasX = math.Abs(unitDir.x) > 1e-15
+	let hasY = math.Abs(unitDir.y) > 1e-15
+	let hasZ = math.Abs(unitDir.z) > 1e-15
+	let ix = if hasX { 1.0 / unitDir.x } else { 0.0 }
+	let iy = if hasY { 1.0 / unitDir.y } else { 0.0 }
+	let iz = if hasZ { 1.0 / unitDir.z } else { 0.0 }
+	let ox = ray.origin.x
+	let oy = ray.origin.y
+	let oz = ray.origin.z
+
+	let rootDist = RayAabbHitDist(
+		ox,
+		oy,
+		oz,
+		ix,
+		iy,
+		iz,
+		hasX,
+		hasY,
+		hasZ,
+		bvh.nodes[bvh.root as I64].aabb,
+		maxDistance,
 	)
+	if rootDist < 0.0 {
+		return MissRaycastHit()
+	}
 
 	var best = MissRaycastHit()
 	var bestDist = maxDistance
 	var stackArr: Array[I32, 64] = Array.Zero()
+	var stackDist: Array[F64, 64] = Array.Zero()
 	var sp: I64 = 1
 	stackArr[0] = bvh.root
+	stackDist[0] = rootDist
 	var overflowStack: ?List[I32] = .None
-	for sp > 0 ||
-			(match overflowStack {
-			.Some(ov) => ov.Len() > 0
-			.None => false
-		}) {
+	var hasOverflow = false
+	for sp > 0 || hasOverflow {
 		var idx: I32 = 0
 		if sp > 0 {
 			sp -= 1
+			if stackDist[sp] > bestDist {
+				continue
+			}
 			idx = stackArr[sp]
 		} else {
 			match overflowStack {
@@ -354,14 +490,15 @@ fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, max
 						.Some(v) => v
 						.None => break
 					}
+					hasOverflow = ov.Len() > 0
 				}
 				.None => break
 			}
+			if RayAabbHitDist(ox, oy, oz, ix, iy, iz, hasX, hasY, hasZ, bvh.nodes[idx as I64].aabb, bestDist) < 0.0 {
+				continue
+			}
 		}
 		let node = bvh.nodes[idx as I64]
-		if !RayIntersectsAabbFast(ray.origin, invDir, unitDir, node.aabb, bestDist) {
-			continue
-		}
 		if BvhIsLeaf(node) {
 			let bIdx = node.bodyIdx
 			if bIdx < 0 || bIdx as I64 >= bodies.Len() {
@@ -378,27 +515,84 @@ fun WorldRaycast(bodies: List[Body3d], bvh: DynamicBvh3d, ray: vecmath.Ray3, max
 				bestDist = h.distance
 			}
 		} else {
-			if sp < 64 {
-				stackArr[sp] = node.left
-				sp += 1
-			} else {
-				match overflowStack {
-					.Some(ov) => ov.Push(node.left)
-					.None => {
-						let ov: List[I32] = [node.left]
-						overflowStack = .Some(ov)
+			let lIdx = node.left
+			let rIdx = node.right
+			let dL = RayAabbHitDist(ox, oy, oz, ix, iy, iz, hasX, hasY, hasZ, bvh.nodes[lIdx as I64].aabb, bestDist)
+			let dR = RayAabbHitDist(ox, oy, oz, ix, iy, iz, hasX, hasY, hasZ, bvh.nodes[rIdx as I64].aabb, bestDist)
+			if dL >= 0.0 && dR >= 0.0 {
+				// Push farther child first so nearer child is popped first to tighten bestDist early.
+				let firstIdx = if dL <= dR { rIdx } else { lIdx }
+				let firstD = if dL <= dR { dR } else { dL }
+				let secondIdx = if dL <= dR { lIdx } else { rIdx }
+				let secondD = if dL <= dR { dL } else { dR }
+				if sp < 64 {
+					stackArr[sp] = firstIdx
+					stackDist[sp] = firstD
+					sp += 1
+				} else {
+					match overflowStack {
+						.Some(ov) => {
+							ov.Push(firstIdx)
+							hasOverflow = true
+						}
+						.None => {
+							let ov: List[I32] = [firstIdx]
+							overflowStack = .Some(ov)
+							hasOverflow = true
+						}
 					}
 				}
-			}
-			if sp < 64 {
-				stackArr[sp] = node.right
-				sp += 1
-			} else {
-				match overflowStack {
-					.Some(ov) => ov.Push(node.right)
-					.None => {
-						let ov: List[I32] = [node.right]
-						overflowStack = .Some(ov)
+				if sp < 64 {
+					stackArr[sp] = secondIdx
+					stackDist[sp] = secondD
+					sp += 1
+				} else {
+					match overflowStack {
+						.Some(ov) => {
+							ov.Push(secondIdx)
+							hasOverflow = true
+						}
+						.None => {
+							let ov: List[I32] = [secondIdx]
+							overflowStack = .Some(ov)
+							hasOverflow = true
+						}
+					}
+				}
+			} else if dL >= 0.0 {
+				if sp < 64 {
+					stackArr[sp] = lIdx
+					stackDist[sp] = dL
+					sp += 1
+				} else {
+					match overflowStack {
+						.Some(ov) => {
+							ov.Push(lIdx)
+							hasOverflow = true
+						}
+						.None => {
+							let ov: List[I32] = [lIdx]
+							overflowStack = .Some(ov)
+							hasOverflow = true
+						}
+					}
+				}
+			} else if dR >= 0.0 {
+				if sp < 64 {
+					stackArr[sp] = rIdx
+					stackDist[sp] = dR
+					sp += 1
+				} else {
+					match overflowStack {
+						.Some(ov) => {
+							ov.Push(rIdx)
+							hasOverflow = true
+						}
+						.None => {
+							let ov: List[I32] = [rIdx]
+							overflowStack = .Some(ov)
+							hasOverflow = true
+						}
 					}
 				}
 			}

@@ -165,56 +165,146 @@ fun CollideBoxBoxSat(
 	rotB: vecmath.Mat3,
 	heB: vecmath.Vec3,
 ) -> NarrowphaseResult {
+	let a0 = vecmath.Vec3.New(rotA.m[0], rotA.m[1], rotA.m[2])
+	let a1 = vecmath.Vec3.New(rotA.m[3], rotA.m[4], rotA.m[5])
+	let a2 = vecmath.Vec3.New(rotA.m[6], rotA.m[7], rotA.m[8])
+	let b0 = vecmath.Vec3.New(rotB.m[0], rotB.m[1], rotB.m[2])
+	let b1 = vecmath.Vec3.New(rotB.m[3], rotB.m[4], rotB.m[5])
+	let b2 = vecmath.Vec3.New(rotB.m[6], rotB.m[7], rotB.m[8])
+
 	let t = posB.Sub(posA)
+	// Relative rotation matrix R[i][j] = dot(a_i, b_j) and |R[i][j]|
+	let r00 = a0.Dot(b0)
+	let r01 = a0.Dot(b1)
+	let r02 = a0.Dot(b2)
+	let r10 = a1.Dot(b0)
+	let r11 = a1.Dot(b1)
+	let r12 = a1.Dot(b2)
+	let r20 = a2.Dot(b0)
+	let r21 = a2.Dot(b1)
+	let r22 = a2.Dot(b2)
+
+	let ar00 = math.Abs(r00)
+	let ar01 = math.Abs(r01)
+	let ar02 = math.Abs(r02)
+	let ar10 = math.Abs(r10)
+	let ar11 = math.Abs(r11)
+	let ar12 = math.Abs(r12)
+	let ar20 = math.Abs(r20)
+	let ar21 = math.Abs(r21)
+	let ar22 = math.Abs(r22)
+
 	var minOverlap = P3D_F64_MAX
 	var bestNormal = vecmath.Vec3.UnitY()
 	var bestAxis: I32 = -1
 
-	var i: I32 = 0
-	for i < 6 {
-		let axis = if i < 3 {
-			rotA.Col(i as I64)
-		} else {
-			rotB.Col((i - 3) as I64)
-		}
-		let rA = BoxProjectRadius(rotA, heA, axis)
-		let rB = BoxProjectRadius(rotB, heB, axis)
-		let dist = math.Abs(t.Dot(axis))
-		let overlap = rA + rB - dist
-		if overlap < 0.0 {
-			return MissNarrowphase()
-		}
-		if overlap < minOverlap {
-			minOverlap = overlap
-			bestAxis = i
-			bestNormal = if t.Dot(axis) >= 0.0 { axis } else { -axis }
-		}
-		i += 1
+	// Face axes of A (0..2)
+	let ta0 = t.Dot(a0)
+	let ov0 = heA.x + (heB.x * ar00 + heB.y * ar01 + heB.z * ar02) - math.Abs(ta0)
+	if ov0 < 0.0 {
+		return MissNarrowphase()
+	}
+	minOverlap = ov0
+	bestAxis = 0
+	bestNormal = if ta0 >= 0.0 { a0 } else { -a0 }
+
+	let ta1 = t.Dot(a1)
+	let ov1 = heA.y + (heB.x * ar10 + heB.y * ar11 + heB.z * ar12) - math.Abs(ta1)
+	if ov1 < 0.0 {
+		return MissNarrowphase()
+	}
+	if ov1 < minOverlap {
+		minOverlap = ov1
+		bestAxis = 1
+		bestNormal = if ta1 >= 0.0 { a1 } else { -a1 }
 	}
 
+	let ta2 = t.Dot(a2)
+	let ov2 = heA.z + (heB.x * ar20 + heB.y * ar21 + heB.z * ar22) - math.Abs(ta2)
+	if ov2 < 0.0 {
+		return MissNarrowphase()
+	}
+	if ov2 < minOverlap {
+		minOverlap = ov2
+		bestAxis = 2
+		bestNormal = if ta2 >= 0.0 { a2 } else { -a2 }
+	}
+
+	// Face axes of B (3..5)
+	let tb0 = t.Dot(b0)
+	let ov3 = heA.x * ar00 + heA.y * ar10 + heA.z * ar20 + heB.x - math.Abs(tb0)
+	if ov3 < 0.0 {
+		return MissNarrowphase()
+	}
+	if ov3 < minOverlap {
+		minOverlap = ov3
+		bestAxis = 3
+		bestNormal = if tb0 >= 0.0 { b0 } else { -b0 }
+	}
+
+	let tb1 = t.Dot(b1)
+	let ov4 = heA.x * ar01 + heA.y * ar11 + heA.z * ar21 + heB.y - math.Abs(tb1)
+	if ov4 < 0.0 {
+		return MissNarrowphase()
+	}
+	if ov4 < minOverlap {
+		minOverlap = ov4
+		bestAxis = 4
+		bestNormal = if tb1 >= 0.0 { b1 } else { -b1 }
+	}
+
+	let tb2 = t.Dot(b2)
+	let ov5 = heA.x * ar02 + heA.y * ar12 + heA.z * ar22 + heB.z - math.Abs(tb2)
+	if ov5 < 0.0 {
+		return MissNarrowphase()
+	}
+	if ov5 < minOverlap {
+		minOverlap = ov5
+		bestAxis = 5
+		bestNormal = if tb2 >= 0.0 { b2 } else { -b2 }
+	}
+
+	// 9 edge-edge cross axes (6..14) using precomputed R & tA projections (no extra dot products)
 	let edgeBias = 0.995
-	var ia: I32 = 0
+	let axesA: Array[vecmath.Vec3, 3] = [a0, a1, a2]
+	let axesB: Array[vecmath.Vec3, 3] = [b0, b1, b2]
+	let rMat: Array[F64, 9] = [r00, r01, r02, r10, r11, r12, r20, r21, r22]
+	let arMat: Array[F64, 9] = [ar00, ar01, ar02, ar10, ar11, ar12, ar20, ar21, ar22]
+	let heAArr: Array[F64, 3] = [heA.x, heA.y, heA.z]
+	let heBArr: Array[F64, 3] = [heB.x, heB.y, heB.z]
+	let tAArr: Array[F64, 3] = [ta0, ta1, ta2]
+
+	var ia: I64 = 0
 	for ia < 3 {
-		let axisA = rotA.Col(ia as I64)
-		var ib: I32 = 0
+		let ia1 = (ia + 1) % 3
+		let ia2 = (ia + 2) % 3
+		let axisA = axesA[ia]
+		var ib: I64 = 0
 		for ib < 3 {
-			let axisB = rotB.Col(ib as I64)
-			let raw = axisA.Cross(axisB)
-			let lsq = raw.LenSq()
+			let ib1 = (ib + 1) % 3
+			let ib2 = (ib + 2) % 3
+			// |a_ia x b_ib|^2 = 1 - (a_ia . b_ib)^2
+			let rVal = rMat[ia * 3 + ib]
+			let lsq = 1.0 - rVal * rVal
 			if lsq > 1e-12 {
-				let invL = 1.0 / math.Sqrt(lsq)
-				let axis = raw.Scale(invL)
-				let rA = BoxProjectRadius(rotA, heA, axis)
-				let rB = BoxProjectRadius(rotB, heB, axis)
-				let dist = math.Abs(t.Dot(axis))
-				let overlap = rA + rB - dist
-				if overlap < 0.0 {
+				let rA = heAArr[ia1] * arMat[ia2 * 3 + ib] + heAArr[ia2] * arMat[ia1 * 3 + ib]
+				let rB = heBArr[ib1] * arMat[ia * 3 + ib2] + heBArr[ib2] * arMat[ia * 3 + ib1]
+				let signedDist = tAArr[ia2] * rMat[ia1 * 3 + ib] - tAArr[ia1] * rMat[ia2 * 3 + ib]
+				let rawOverlap = rA + rB - math.Abs(signedDist)
+				if rawOverlap < 0.0 {
 					return MissNarrowphase()
 				}
+				let invL = 1.0 / math.Sqrt(lsq)
+				let overlap = rawOverlap * invL
 				if overlap < minOverlap * edgeBias - 1e-5 {
 					minOverlap = overlap
-					bestAxis = 6 + ia * 3 + ib
-					bestNormal = if t.Dot(axis) >= 0.0 { axis } else { -axis }
+					bestAxis = (6 + ia * 3 + ib) as I32
+					let raw = axisA.Cross(axesB[ib])
+					bestNormal = if signedDist >= 0.0 {
+						raw.Scale(invL)
+					} else {
+						raw.Scale(-invL)
+					}
 				}
 			}
 			ib += 1

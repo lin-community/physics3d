@@ -264,11 +264,19 @@ def World3d {
 			i += 1
 		}
 
-		// 2. Dynamic BVH update with predictive displacement expansion
+		// 2. Dynamic BVH update with predictive displacement expansion (skip static/sleeping bodies)
 		i = 0
 		for i < n {
 			let b = self.bodies[i]
-			if !b.alive {
+			if !b.alive || b.sleeping {
+				i += 1
+				continue
+			}
+			let isStatic = match b.bodyType {
+				.Static => true
+				_ => false
+			}
+			if isStatic {
 				i += 1
 				continue
 			}
