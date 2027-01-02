@@ -1,0 +1,103 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import vecmath
+
+@Bench
+fun BenchCcdSweepSphereAabb(b: ^testing.Bench) {
+	let aabbMin = vecmath.Vec3.New(-0.5, -0.5, -0.5)
+	let aabbMax = vecmath.Vec3.New(0.5, 0.5, 0.5)
+	let centers: List[vecmath.Vec3] = []
+	let deltas: List[vecmath.Vec3] = []
+	var rng: U64 = 1122334455u64
+	var i: I64 = 0
+	for i < 256 {
+		let c = vecmath.Vec3.New(
+			BenchRange(var rng, -4.0, -1.5),
+			BenchRange(var rng, -1.2, 1.2),
+			BenchRange(var rng, -1.2, 1.2),
+		)
+		let d = vecmath.Vec3.New(
+			BenchRange(var rng, 3.0, 8.0),
+			BenchRange(var rng, -0.5, 0.5),
+			BenchRange(var rng, -0.5, 0.5),
+		)
+		centers.Push(c)
+		deltas.Push(d)
+		i += 1
+	}
+	b.Iter { =>
+		var hitSum: I64 = 0
+		var k: I64 = 0
+		for k < 256 {
+			if SweepSphereAabb(centers[k], 0.35, deltas[k], aabbMin, aabbMax).hit {
+				hitSum += 1
+			}
+			k += 1
+		}
+		b.Keep(hitSum)
+	}
+}
+
+@Bench
+fun BenchCcdRayObb(b: ^testing.Bench) {
+	let obbCenter = vecmath.Vec3.New(2.0, 0.0, 0.0)
+	let obbRot = vecmath.Quat.FromEuler(0.4, 0.7, -0.3)
+	let obbHe = vecmath.Vec3.New(0.8, 1.1, 0.6)
+	let origins: List[vecmath.Vec3] = []
+	let dirs: List[vecmath.Vec3] = []
+	var rng: U64 = 5544332211u64
+	var i: I64 = 0
+	for i < 256 {
+		origins.Push(vecmath.Vec3.New(
+			BenchRange(var rng, -4.0, -1.0),
+			BenchRange(var rng, -1.5, 1.5),
+			BenchRange(var rng, -1.5, 1.5),
+		))
+		dirs.Push(vecmath.Vec3.New(1.0, BenchRange(var rng, -0.3, 0.3), BenchRange(var rng, -0.3, 0.3)))
+		i += 1
+	}
+	b.Iter { =>
+		var hitSum: I64 = 0
+		var k: I64 = 0
+		for k < 256 {
+			if RayObb(origins[k], dirs[k], 12.0, obbCenter, obbRot, obbHe).hit {
+				hitSum += 1
+			}
+			k += 1
+		}
+		b.Keep(hitSum)
+	}
+}
+
+@Bench
+fun BenchJointsPgsChain16(b: ^testing.Bench) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	let w = BenchMustWorld(opts)
+	let anchor = match w.AddBody(Body3d.Static(.Sphere{ radius: 0.15 }, vecmath.Vec3.New(0.0, 20.0, 0.0))) {
+		.Ok(id) => id
+		.Err(e) => panic ("bench AddBody failed: " + e.ToString())
+	}
+	let joints = box JointSet.New()
+	var prev = anchor
+	var i: I64 = 0
+	for i < 16 {
+		let cur = match w.AddBody(Body3d.Dynamic(
+			.Box{ halfExtents: vecmath.Vec3.New(0.25, 0.45, 0.25) },
+			vecmath.Vec3.New(0.0, 20.0 - (i + 1) as F64 * 1.0, 0.0),
+			1.0,
+		)) {
+			.Ok(id) => id
+			.Err(e) => panic ("bench AddBody failed: " + e.ToString())
+		}
+		_ = joints.AddBallSocket(BallSocketJoint.New(prev, cur, vecmath.Vec3.New(0.0, -0.5, 0.0), vecmath.Vec3.New(0.0, 0.5, 0.0)))
+		prev = cur
+		i += 1
+	}
+	let cfg = JointSolverConfig.Default()
+	b.Iter { =>
+		SolveJoints(var *w, var *joints, 1.0 / 60.0, cfg)
+		b.Keep(joints.Count())
+	}
+}

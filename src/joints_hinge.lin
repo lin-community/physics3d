@@ -1,0 +1,390 @@
+//! 5-DOF `HingeJoint` PGS preparation/iteration helpers and `World3d.StepWithJoints`.
+
+import core.math
+import vecmath
+
+/// Internal per-step prepared state for a `HingeJoint`.
+struct PreparedHinge {
+	active: Bool
+	idxA: I64
+	idxB: I64
+	rA: vecmath.Vec3
+	rB: vecmath.Vec3
+	invKLin: vecmath.Mat3
+	linBias: vecmath.Vec3
+	axis: vecmath.Vec3
+	u: vecmath.Vec3
+	v: vecmath.Vec3
+	hasAngAlign: Bool
+	invAng11: F64
+	invAng12: F64
+	invAng22: F64
+	angBias1: F64
+	angBias2: F64
+	effAxis: F64
+	limitMode: I32 // 0 = inactive, -1 = upper limit (imp <= 0), +1 = lower limit (imp >= 0), 2 = locked
+	limitBias: F64
+	motorActive: Bool
+	motorSpeed: F64
+	maxMotorImp: F64
+	gamma: F64
+}
+
+fun PrepareHingeJoint(
+	var bodies: List[Body3d],
+	var j: HingeJoint,
+	dt: F64,
+	warmScale: F64,
+	maxBias: F64,
+	maxImp: F64,
+) -> PreparedHinge {
+	let inactive = PreparedHinge{
+		active: false
+		idxA: -1
+		idxB: -1
+		rA: vecmath.Vec3.Zero()
+		rB: vecmath.Vec3.Zero()
+		invKLin: vecmath.Mat3.Zero()
+		linBias: vecmath.Vec3.Zero()
+		axis: vecmath.Vec3.UnitY()
+		u: vecmath.Vec3.UnitX()
+		v: vecmath.Vec3.UnitZ()
+		hasAngAlign: false
+		invAng11: 0.0
+		invAng12: 0.0
+		invAng22: 0.0
+		angBias1: 0.0
+		angBias2: 0.0
+		effAxis: 0.0
+		limitMode: 0
+		limitBias: 0.0
+		motorActive: false
+		motorSpeed: 0.0
+		maxMotorImp: 0.0
+		gamma: 0.0
+	}
+	if !JointBodiesValid(bodies, j.bodyA, j.bodyB) || !IsFiniteVec3(j.localAnchorA) ||
+			!IsFiniteVec3(j.localAnchorB) || !IsFiniteVec3(j.localAxisA) ||
+			!IsFiniteVec3(j.localAxisB) || !IsFiniteVec3(j.localRefA) ||
+			!IsFiniteVec3(j.localRefB) || !IsFiniteF64(j.compliance) || j.compliance < 0.0 ||
+			!IsFiniteF64(j.baumgarteBeta) {
+		ResetHingeImpulses(var j)
+		return inactive
+	}
+	if !(j.localAxisA.LenSq() > P3D_LEN_SQ_EPS) || !(j.localAxisB.LenSq() > P3D_LEN_SQ_EPS) {
+		ResetHingeImpulses(var j)
+		return inactive
+	}
+	SanitizeHingeImpulses(var j)
+
+	let idxA = j.bodyA.index as I64
+	let idxB = j.bodyB.index as I64
+	WakeJointBodies(var bodies, idxA, idxB)
+	let bA = bodies[idxA]
+	let bB = bodies[idxB]
+	let qA = SafeQuatNormalize(bA.rotation)
+	let qB = SafeQuatNormalize(bB.rotation)
+	let rA = QuatRotateUnit(qA, j.localAnchorA)
+	let rB = QuatRotateUnit(qB, j.localAnchorB)
+	let invMA = if IsDynamicBody(bA) { bA.invMass } else { 0.0 }
+	let invMB = if IsDynamicBody(bB) { bB.invMass } else { 0.0 }
+	let invIA = if invMA > 0.0 {
+		bA.worldInvInertia
+	} else {
+		vecmath.Mat3.Zero()
+	}
+	let invIB = if invMB > 0.0 {
+		bB.worldInvInertia
+	} else {
+		vecmath.Mat3.Zero()
+	}
+	let gamma = j.compliance / dt
+	let invKLin = match ComputePointEffectiveMass(invMA, invMB, invIA, invIB, rA, rB, gamma) {
+		.Some(m) => m
+		.None => {
+			ResetHingeImpulses(var j)
+			return inactive
+		}
+	}
+	let beta = ClampF64(j.baumgarteBeta, 0.0, 1.0)
+	let linErr = bB.position.Add(rB).Sub(bA.position.Add(rA))
+	let linBias = ClampVec3Len(linErr.Scale(beta / dt), maxBias)
+
+	// 2-DOF angular alignment basis perpendicular to world axis of A
+	let a1 = SafeNormalizeOr(QuatRotateUnit(qA, j.localAxisA), vecmath.Vec3.UnitY())
+	let a2 = SafeNormalizeOr(QuatRotateUnit(qB, j.localAxisB), vecmath.Vec3.UnitY())
+	let basis = BuildTangentBasis(a1)
+	let u = basis.0
+	let v = basis.1
+	let sumInvI = invIA.Add(invIB)
+	let k11 = u.Dot(sumInvI.MulVec3(u)) + gamma
+	let k12 = u.Dot(sumInvI.MulVec3(v))
+	let k22 = v.Dot(sumInvI.MulVec3(v)) + gamma
+	let det = k11 * k22 - k12 * k12
+	var hasAngAlign = false
+	var invAng11: F64 = 0.0
+	var invAng12: F64 = 0.0
+	var invAng22: F64 = 0.0
+	if IsFiniteF64(det) && det > P3D_EPS {
+		hasAngAlign = true
+		invAng11 = k22 / det
+		invAng12 = -k12 / det
+		invAng22 = k11 / det
+	}
+	// Angular alignment error: C = a1 x a2 so dC/dt ~= (wB - wA)_perp
+	let crossErr = if a1.Dot(a2) < -0.999 {
+		u.Scale(vecmath.PI)
+	} else {
+		a1.Cross(a2)
+	}
+	let angBias1 = ClampF64(beta / dt * crossErr.Dot(u), -maxBias, maxBias)
+	let angBias2 = ClampF64(beta / dt * crossErr.Dot(v), -maxBias, maxBias)
+
+	// Axial effective mass for limits & motor
+	let kAxis = a1.Dot(sumInvI.MulVec3(a1))
+	let effAxis = if IsFiniteF64(kAxis) && kAxis > P3D_EPS {
+		1.0 / kAxis
+	} else {
+		0.0
+	}
+
+	// Measure hinge angle in [-PI, PI] around a1
+	var limitMode: I32 = 0
+	var limitBias: F64 = 0.0
+	if j.enableLimits && effAxis > 0.0 && IsFiniteF64(j.minAngle) && IsFiniteF64(j.maxAngle) &&
+			j.minAngle <= j.maxAngle {
+		let angle = ComputeHingeAngle(qA, qB, a1, u, j.localRefA, j.localRefB)
+		if math.Abs(j.maxAngle - j.minAngle) <= P3D_EPS {
+			limitMode = 2
+			limitBias = ClampF64(beta / dt * (angle - j.minAngle), -maxBias, maxBias)
+		} else if angle < j.minAngle {
+			limitMode = 1
+			limitBias = ClampF64(beta / dt * (angle - j.minAngle), -maxBias, 0.0)
+		} else if angle > j.maxAngle {
+			limitMode = -1
+			limitBias = ClampF64(beta / dt * (angle - j.maxAngle), 0.0, maxBias)
+		} else {
+			j.limitImpulse = 0.0
+		}
+	} else {
+		j.limitImpulse = 0.0
+	}
+
+	let motorActive = j.enableMotor && effAxis > 0.0 && IsFiniteF64(j.motorSpeed) &&
+		IsFiniteF64(j.maxMotorTorque) && j.maxMotorTorque > 0.0
+	let maxMotorImp = if motorActive {
+		math.Min(j.maxMotorTorque * dt, maxImp)
+	} else {
+		0.0
+	}
+	if !motorActive {
+		j.motorImpulse = 0.0
+	}
+
+	// Warm-start impulses
+	let wsLin = ClampVec3Len(j.linearImpulse.Scale(warmScale), maxImp)
+	j.linearImpulse = wsLin
+	if wsLin.LenSq() > 0.0 {
+		ApplyJointLinearImpulse(var bodies, idxA, idxB, rA, rB, wsLin)
+	}
+	if hasAngAlign {
+		j.angularImpulse1 = ClampF64(j.angularImpulse1 * warmScale, -maxImp, maxImp)
+		j.angularImpulse2 = ClampF64(j.angularImpulse2 * warmScale, -maxImp, maxImp)
+		let wsAng = u.Scale(j.angularImpulse1).Add(v.Scale(j.angularImpulse2))
+		if wsAng.LenSq() > 0.0 {
+			ApplyJointAngularImpulse(var bodies, idxA, idxB, wsAng)
+		}
+	} else {
+		j.angularImpulse1 = 0.0
+		j.angularImpulse2 = 0.0
+	}
+	if limitMode != 0 {
+		var wsLim = j.limitImpulse * warmScale
+		if limitMode == 1 {
+			wsLim = ClampF64(wsLim, 0.0, maxImp)
+		} else if limitMode == -1 {
+			wsLim = ClampF64(wsLim, -maxImp, 0.0)
+		} else {
+			wsLim = ClampF64(wsLim, -maxImp, maxImp)
+		}
+		j.limitImpulse = wsLim
+		if wsLim != 0.0 {
+			ApplyJointAngularImpulse(var bodies, idxA, idxB, a1.Scale(wsLim))
+		}
+	}
+	if motorActive {
+		j.motorImpulse = ClampF64(j.motorImpulse * warmScale, -maxMotorImp, maxMotorImp)
+		if j.motorImpulse != 0.0 {
+			ApplyJointAngularImpulse(var bodies, idxA, idxB, a1.Scale(j.motorImpulse))
+		}
+	}
+
+	PreparedHinge{
+		active: true
+		idxA: idxA
+		idxB: idxB
+		rA: rA
+		rB: rB
+		invKLin: invKLin
+		linBias: linBias
+		axis: a1
+		u: u
+		v: v
+		hasAngAlign: hasAngAlign
+		invAng11: invAng11
+		invAng12: invAng12
+		invAng22: invAng22
+		angBias1: angBias1
+		angBias2: angBias2
+		effAxis: effAxis
+		limitMode: limitMode
+		limitBias: limitBias
+		motorActive: motorActive
+		motorSpeed: j.motorSpeed
+		maxMotorImp: maxMotorImp
+		gamma: gamma
+	}
+}
+
+fun IterateHingeJoint(var bodies: List[Body3d], p: PreparedHinge, var j: HingeJoint, maxImp: F64) {
+	// 1. Motor drive about hinge axis
+	if p.motorActive {
+		let wRel = bodies[p.idxB].angularVelocity.Sub(bodies[p.idxA].angularVelocity).Dot(p.axis)
+		let dImp = (p.motorSpeed - wRel) * p.effAxis
+		if IsFiniteF64(dImp) {
+			let oldM = j.motorImpulse
+			let nextM = ClampF64(oldM + dImp, -p.maxMotorImp, p.maxMotorImp)
+			let applyM = nextM - oldM
+			j.motorImpulse = nextM
+			if applyM != 0.0 {
+				ApplyJointAngularImpulse(var bodies, p.idxA, p.idxB, p.axis.Scale(applyM))
+			}
+		}
+	}
+
+	// 2. Angular limits about hinge axis
+	if p.limitMode != 0 {
+		let wRel = bodies[p.idxB].angularVelocity.Sub(bodies[p.idxA].angularVelocity).Dot(p.axis)
+		let dImp = -(wRel + p.limitBias) * p.effAxis
+		if IsFiniteF64(dImp) {
+			let oldL = j.limitImpulse
+			var nextL = oldL + dImp
+			if p.limitMode == 1 {
+				nextL = ClampF64(nextL, 0.0, maxImp)
+			} else if p.limitMode == -1 {
+				nextL = ClampF64(nextL, -maxImp, 0.0)
+			} else {
+				nextL = ClampF64(nextL, -maxImp, maxImp)
+			}
+			let applyL = nextL - oldL
+			j.limitImpulse = nextL
+			if applyL != 0.0 {
+				ApplyJointAngularImpulse(var bodies, p.idxA, p.idxB, p.axis.Scale(applyL))
+			}
+		}
+	}
+
+	// 3. 2-DOF angular alignment perpendicular to hinge axis
+	if p.hasAngAlign {
+		let wDiff = bodies[p.idxB].angularVelocity.Sub(bodies[p.idxA].angularVelocity)
+		let r1 = wDiff.Dot(p.u) + p.angBias1 + p.gamma * j.angularImpulse1
+		let r2 = wDiff.Dot(p.v) + p.angBias2 + p.gamma * j.angularImpulse2
+		let d1 = -(p.invAng11 * r1 + p.invAng12 * r2)
+		let d2 = -(p.invAng12 * r1 + p.invAng22 * r2)
+		if IsFiniteF64(d1) && IsFiniteF64(d2) {
+			let old1 = j.angularImpulse1
+			let old2 = j.angularImpulse2
+			let next1 = ClampF64(old1 + d1, -maxImp, maxImp)
+			let next2 = ClampF64(old2 + d2, -maxImp, maxImp)
+			let a1 = next1 - old1
+			let a2 = next2 - old2
+			j.angularImpulse1 = next1
+			j.angularImpulse2 = next2
+			if a1 != 0.0 || a2 != 0.0 {
+				ApplyJointAngularImpulse(var bodies, p.idxA, p.idxB, p.u.Scale(a1).Add(p.v.Scale(a2)))
+			}
+		}
+	}
+
+	// 4. 3-DOF linear anchor coincidence
+	let bA = bodies[p.idxA]
+	let bB = bodies[p.idxB]
+	let vA = bA.linearVelocity.Add(bA.angularVelocity.Cross(p.rA))
+	let vB = bB.linearVelocity.Add(bB.angularVelocity.Cross(p.rB))
+	let rhs = vB.Sub(vA).Add(p.linBias).Add(j.linearImpulse.Scale(p.gamma))
+	let dP = p.invKLin.MulVec3(-rhs)
+	if IsFiniteVec3(dP) {
+		let oldP = j.linearImpulse
+		let nextP = ClampVec3Len(oldP.Add(dP), maxImp)
+		let applyP = nextP.Sub(oldP)
+		j.linearImpulse = nextP
+		if applyP.LenSq() > 0.0 {
+			ApplyJointLinearImpulse(var bodies, p.idxA, p.idxB, p.rA, p.rB, applyP)
+		}
+	}
+}
+
+/// Computes the signed relative rotation angle (radians in `[-PI, PI]`) of a `HingeJoint` around its hinge axis.
+pub fun HingeCurrentAngle(world: World3d, j: HingeJoint) -> F64 {
+	if !world.IsLiveBody(j.bodyA) || !world.IsLiveBody(j.bodyB) {
+		return 0.0
+	}
+	let bA = world.bodies[j.bodyA.index as I64]
+	let bB = world.bodies[j.bodyB.index as I64]
+	if !IsFiniteQuat(bA.rotation) || !IsFiniteQuat(bB.rotation) {
+		return 0.0
+	}
+	let qA = SafeQuatNormalize(bA.rotation)
+	let qB = SafeQuatNormalize(bB.rotation)
+	let a1 = SafeNormalizeOr(QuatRotateUnit(qA, j.localAxisA), vecmath.Vec3.UnitY())
+	let basis = BuildTangentBasis(a1)
+	ComputeHingeAngle(qA, qB, a1, basis.0, j.localRefA, j.localRefB)
+}
+
+@NoGC
+fun ComputeHingeAngle(
+	qA: vecmath.Quat,
+	qB: vecmath.Quat,
+	axisW: vecmath.Vec3,
+	fallbackU: vecmath.Vec3,
+	localRefA: vecmath.Vec3,
+	localRefB: vecmath.Vec3,
+) -> F64 {
+	let refA = SafeNormalizeOr(QuatRotateUnit(qA, localRefA), fallbackU)
+	let projA = SafeNormalizeOr(refA.Sub(axisW.Scale(refA.Dot(axisW))), fallbackU)
+	let tangA = axisW.Cross(projA)
+	let refB = SafeNormalizeOr(QuatRotateUnit(qB, localRefB), fallbackU)
+	let projB = refB.Sub(axisW.Scale(refB.Dot(axisW)))
+	let sinVal = projB.Dot(tangA)
+	let cosVal = projB.Dot(projA)
+	if !IsFiniteF64(sinVal) || !IsFiniteF64(cosVal) {
+		return 0.0
+	}
+	math.Atan2(sinVal, cosVal)
+}
+
+fun ResetHingeImpulses(var j: HingeJoint) {
+	j.linearImpulse = vecmath.Vec3.Zero()
+	j.angularImpulse1 = 0.0
+	j.angularImpulse2 = 0.0
+	j.limitImpulse = 0.0
+	j.motorImpulse = 0.0
+}
+
+fun SanitizeHingeImpulses(var j: HingeJoint) {
+	if !IsFiniteVec3(j.linearImpulse) {
+		j.linearImpulse = vecmath.Vec3.Zero()
+	}
+	if !IsFiniteF64(j.angularImpulse1) {
+		j.angularImpulse1 = 0.0
+	}
+	if !IsFiniteF64(j.angularImpulse2) {
+		j.angularImpulse2 = 0.0
+	}
+	if !IsFiniteF64(j.limitImpulse) {
+		j.limitImpulse = 0.0
+	}
+	if !IsFiniteF64(j.motorImpulse) {
+		j.motorImpulse = 0.0
+	}
+}

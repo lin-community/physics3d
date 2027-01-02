@@ -1,0 +1,427 @@
+//! Shared joint validation, effective-mass math, impulse application,
+//! and PGS prepare/iterate kernels for `DistanceJoint` and `BallSocketJoint`.
+
+import core.math
+import vecmath
+
+/// Internal per-step prepared state for a `DistanceJoint`.
+struct PreparedDistance {
+	active: Bool
+	idxA: I64
+	idxB: I64
+	rA: vecmath.Vec3
+	rB: vecmath.Vec3
+	axis: vecmath.Vec3
+	effMass: F64
+	bias: F64
+	gamma: F64
+	damping: F64
+	mode: I32 // 0 = bilateral fixed, -1 = max-distance (imp <= 0), +1 = min-distance (imp >= 0)
+}
+
+/// Internal per-step prepared state for a `BallSocketJoint`.
+struct PreparedBallSocket {
+	active: Bool
+	idxA: I64
+	idxB: I64
+	rA: vecmath.Vec3
+	rB: vecmath.Vec3
+	invK: vecmath.Mat3
+	bias: vecmath.Vec3
+	gamma: F64
+}
+
+fun IsLiveBodyInList(bodies: List[Body3d], id: BodyId3d) -> Bool {
+	if id.index < 0 || id.index as I64 >= bodies.Len() {
+		return false
+	}
+	let b = bodies[id.index as I64]
+	b.alive && b.generation == id.generation
+}
+
+/// Returns `true` if bodies `ia` and `ib` are directly linked by a ball-socket or hinge joint
+/// (standard articulated-body contact exclusion around shared pivots).
+fun AreBodiesJointLinked(joints: JointSet, ia: I32, ib: I32) -> Bool {
+	var i: I64 = 0
+	for i < joints.ballSocketJoints.Len() {
+		let j = joints.ballSocketJoints[i]
+		if (j.bodyA.index == ia && j.bodyB.index == ib) || (j.bodyA.index == ib && j.bodyB.index == ia) {
+			return true
+		}
+		i += 1
+	}
+	i = 0
+	for i < joints.hingeJoints.Len() {
+		let j = joints.hingeJoints[i]
+		if (j.bodyA.index == ia && j.bodyB.index == ib) || (j.bodyA.index == ib && j.bodyB.index == ia) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun JointBodiesValid(bodies: List[Body3d], idA: BodyId3d, idB: BodyId3d) -> Bool {
+	if !IsLiveBodyInList(bodies, idA) || !IsLiveBodyInList(bodies, idB) || idA.index == idB.index {
+		return false
+	}
+	let bA = bodies[idA.index as I64]
+	let bB = bodies[idB.index as I64]
+	if !IsBodyStateFinite(bA) || !IsBodyStateFinite(bB) {
+		return false
+	}
+	let dynA = IsDynamicBody(bA) && bA.invMass > 0.0
+	let dynB = IsDynamicBody(bB) && bB.invMass > 0.0
+	dynA || dynB
+}
+
+fun IsBodyStateFinite(b: Body3d) -> Bool {
+	if !IsFiniteVec3(b.position) || !IsFiniteQuat(b.rotation) ||
+			!IsFiniteVec3(b.linearVelocity) || !IsFiniteVec3(b.angularVelocity) ||
+			!IsFiniteF64(b.invMass) || b.invMass < 0.0 {
+		return false
+	}
+	var k: I64 = 0
+	for k < 9 {
+		if !IsFiniteF64(b.worldInvInertia.m[k]) {
+			return false
+		}
+		k += 1
+	}
+	true
+}
+
+fun WakeJointBodies(var bodies: List[Body3d], idxA: I64, idxB: I64) {
+	var bA = bodies[idxA]
+	if IsDynamicBody(bA) && bA.sleeping {
+		bA.sleeping = false
+		bA.sleepTimer = 0.0
+		bodies[idxA] = bA
+	}
+	var bB = bodies[idxB]
+	if IsDynamicBody(bB) && bB.sleeping {
+		bB.sleeping = false
+		bB.sleepTimer = 0.0
+		bodies[idxB] = bB
+	}
+}
+
+@NoGC
+fun ClampVec3Len(v: vecmath.Vec3, maxLen: F64) -> vecmath.Vec3 {
+	if !IsFiniteVec3(v) || !(maxLen > 0.0) {
+		return vecmath.Vec3.Zero()
+	}
+	let lsq = v.LenSq()
+	if lsq > maxLen * maxLen {
+		return v.Scale(maxLen / math.Sqrt(lsq))
+	}
+	v
+}
+
+@NoGC
+fun SkewMat3(r: vecmath.Vec3) -> vecmath.Mat3 {
+	vecmath.Mat3{ m: [0.0, r.z, -r.y, -r.z, 0.0, r.x, r.y, -r.x, 0.0] }
+}
+
+@NoGC
+fun ComputePointEffectiveMass(
+	invMA: F64,
+	invMB: F64,
+	invIA: vecmath.Mat3,
+	invIB: vecmath.Mat3,
+	rA: vecmath.Vec3,
+	rB: vecmath.Vec3,
+	gamma: F64,
+) -> ?vecmath.Mat3 {
+	let sA = SkewMat3(rA)
+	let sB = SkewMat3(rB)
+	let rotA = sA.Mul(invIA).Mul(sA)
+	let rotB = sB.Mul(invIB).Mul(sB)
+	let diag = invMA + invMB + gamma
+	var m: Array[F64, 9] = Array.Zero()
+	var k: I64 = 0
+	for k < 9 {
+		let base = if k == 0 || k == 4 || k == 8 {
+			diag
+		} else {
+			0.0
+		}
+		m[k] = base - rotA.m[k] - rotB.m[k]
+		k += 1
+	}
+	let mat = vecmath.Mat3{ m: m }
+	mat.Inverse()
+}
+
+fun ApplyJointLinearImpulse(
+	var bodies: List[Body3d],
+	idxA: I64,
+	idxB: I64,
+	rA: vecmath.Vec3,
+	rB: vecmath.Vec3,
+	impulse: vecmath.Vec3,
+) {
+	if !IsFiniteVec3(impulse) {
+		return
+	}
+	var bA = bodies[idxA]
+	if IsDynamicBody(bA) && bA.invMass > 0.0 {
+		bA.linearVelocity = bA.linearVelocity.Sub(impulse.Scale(bA.invMass))
+		bA.angularVelocity = bA.angularVelocity.Sub(bA.worldInvInertia.MulVec3(rA.Cross(impulse)))
+		bodies[idxA] = bA
+	}
+	var bB = bodies[idxB]
+	if IsDynamicBody(bB) && bB.invMass > 0.0 {
+		bB.linearVelocity = bB.linearVelocity.Add(impulse.Scale(bB.invMass))
+		bB.angularVelocity = bB.angularVelocity.Add(bB.worldInvInertia.MulVec3(rB.Cross(impulse)))
+		bodies[idxB] = bB
+	}
+}
+
+fun ApplyJointAngularImpulse(var bodies: List[Body3d], idxA: I64, idxB: I64, angImpulse: vecmath.Vec3) {
+	if !IsFiniteVec3(angImpulse) {
+		return
+	}
+	var bA = bodies[idxA]
+	if IsDynamicBody(bA) && bA.invMass > 0.0 {
+		bA.angularVelocity = bA.angularVelocity.Sub(bA.worldInvInertia.MulVec3(angImpulse))
+		bodies[idxA] = bA
+	}
+	var bB = bodies[idxB]
+	if IsDynamicBody(bB) && bB.invMass > 0.0 {
+		bB.angularVelocity = bB.angularVelocity.Add(bB.worldInvInertia.MulVec3(angImpulse))
+		bodies[idxB] = bB
+	}
+}
+
+fun PrepareDistanceJoint(
+	var bodies: List[Body3d],
+	var j: DistanceJoint,
+	dt: F64,
+	warmScale: F64,
+	maxBias: F64,
+	maxImp: F64,
+) -> PreparedDistance {
+	let inactive = PreparedDistance{
+		active: false
+		idxA: -1
+		idxB: -1
+		rA: vecmath.Vec3.Zero()
+		rB: vecmath.Vec3.Zero()
+		axis: vecmath.Vec3.UnitY()
+		effMass: 0.0
+		bias: 0.0
+		gamma: 0.0
+		damping: 0.0
+		mode: 0
+	}
+	if !JointBodiesValid(bodies, j.bodyA, j.bodyB) || !IsFiniteVec3(j.localAnchorA) ||
+			!IsFiniteVec3(j.localAnchorB) || !IsFiniteF64(j.minDistance) ||
+			!IsFiniteF64(j.maxDistance) || j.minDistance < 0.0 || j.maxDistance < j.minDistance ||
+			!IsFiniteF64(j.compliance) || j.compliance < 0.0 || !IsFiniteF64(j.damping) ||
+			j.damping < 0.0 || !IsFiniteF64(j.baumgarteBeta) {
+		j.impulse = 0.0
+		return inactive
+	}
+	if !IsFiniteF64(j.impulse) {
+		j.impulse = 0.0
+	}
+	let idxA = j.bodyA.index as I64
+	let idxB = j.bodyB.index as I64
+	WakeJointBodies(var bodies, idxA, idxB)
+	let bA = bodies[idxA]
+	let bB = bodies[idxB]
+	let rA = QuatRotateUnit(SafeQuatNormalize(bA.rotation), j.localAnchorA)
+	let rB = QuatRotateUnit(SafeQuatNormalize(bB.rotation), j.localAnchorB)
+	let diff = bB.position.Add(rB).Sub(bA.position.Add(rA))
+	let dist = diff.Len()
+
+	var mode: I32 = 0
+	var err: F64 = 0.0
+	if math.Abs(j.maxDistance - j.minDistance) <= P3D_EPS {
+		mode = 0
+		err = dist - j.minDistance
+	} else if dist > j.maxDistance {
+		mode = -1
+		err = dist - j.maxDistance
+	} else if dist < j.minDistance {
+		mode = 1
+		err = dist - j.minDistance
+	} else {
+		j.impulse = 0.0
+		return inactive
+	}
+
+	let axis = if dist > 1e-9 {
+		diff.Scale(1.0 / dist)
+	} else {
+		vecmath.Vec3.UnitY()
+	}
+	let invMA = if IsDynamicBody(bA) { bA.invMass } else { 0.0 }
+	let invMB = if IsDynamicBody(bB) { bB.invMass } else { 0.0 }
+	let invIA = if invMA > 0.0 {
+		bA.worldInvInertia
+	} else {
+		vecmath.Mat3.Zero()
+	}
+	let invIB = if invMB > 0.0 {
+		bB.worldInvInertia
+	} else {
+		vecmath.Mat3.Zero()
+	}
+	let gamma = j.compliance / dt
+	let rAxN = rA.Cross(axis)
+	let rBxN = rB.Cross(axis)
+	let k = invMA + invMB + rAxN.Dot(invIA.MulVec3(rAxN)) + rBxN.Dot(invIB.MulVec3(rBxN)) + gamma
+	if !IsFiniteF64(k) || !(k > P3D_EPS) {
+		j.impulse = 0.0
+		return inactive
+	}
+	let beta = ClampF64(j.baumgarteBeta, 0.0, 1.0)
+	let bias = ClampF64(beta / dt * err, -maxBias, maxBias)
+	let damp = ClampF64(j.damping, 0.0, 1.0)
+
+	var ws = j.impulse * warmScale
+	if mode == -1 && ws > 0.0 {
+		ws = 0.0
+	} else if mode == 1 && ws < 0.0 {
+		ws = 0.0
+	}
+	ws = ClampF64(ws, -maxImp, maxImp)
+	j.impulse = ws
+	if ws != 0.0 {
+		ApplyJointLinearImpulse(var bodies, idxA, idxB, rA, rB, axis.Scale(ws))
+	}
+	PreparedDistance{
+		active: true
+		idxA: idxA
+		idxB: idxB
+		rA: rA
+		rB: rB
+		axis: axis
+		effMass: 1.0 / k
+		bias: bias
+		gamma: gamma
+		damping: damp
+		mode: mode
+	}
+}
+
+fun IterateDistanceJoint(var bodies: List[Body3d], p: PreparedDistance, var j: DistanceJoint, maxImp: F64) {
+	let bA = bodies[p.idxA]
+	let bB = bodies[p.idxB]
+	let vA = bA.linearVelocity.Add(bA.angularVelocity.Cross(p.rA))
+	let vB = bB.linearVelocity.Add(bB.angularVelocity.Cross(p.rB))
+	let vRel = vB.Sub(vA).Dot(p.axis)
+	let dLambda = -(vRel * (1.0 + p.damping) + p.bias + p.gamma * j.impulse) * p.effMass
+	if !IsFiniteF64(dLambda) {
+		return
+	}
+	let old = j.impulse
+	var next = old + dLambda
+	if p.mode == -1 {
+		next = ClampF64(next, -maxImp, 0.0)
+	} else if p.mode == 1 {
+		next = ClampF64(next, 0.0, maxImp)
+	} else {
+		next = ClampF64(next, -maxImp, maxImp)
+	}
+	let apply = next - old
+	j.impulse = next
+	if apply != 0.0 {
+		ApplyJointLinearImpulse(var bodies, p.idxA, p.idxB, p.rA, p.rB, p.axis.Scale(apply))
+	}
+}
+
+fun PrepareBallSocketJoint(
+	var bodies: List[Body3d],
+	var j: BallSocketJoint,
+	dt: F64,
+	warmScale: F64,
+	maxBias: F64,
+	maxImp: F64,
+) -> PreparedBallSocket {
+	let inactive = PreparedBallSocket{
+		active: false
+		idxA: -1
+		idxB: -1
+		rA: vecmath.Vec3.Zero()
+		rB: vecmath.Vec3.Zero()
+		invK: vecmath.Mat3.Zero()
+		bias: vecmath.Vec3.Zero()
+		gamma: 0.0
+	}
+	if !JointBodiesValid(bodies, j.bodyA, j.bodyB) || !IsFiniteVec3(j.localAnchorA) ||
+			!IsFiniteVec3(j.localAnchorB) || !IsFiniteF64(j.compliance) || j.compliance < 0.0 ||
+			!IsFiniteF64(j.baumgarteBeta) {
+		j.impulse = vecmath.Vec3.Zero()
+		return inactive
+	}
+	if !IsFiniteVec3(j.impulse) {
+		j.impulse = vecmath.Vec3.Zero()
+	}
+	let idxA = j.bodyA.index as I64
+	let idxB = j.bodyB.index as I64
+	WakeJointBodies(var bodies, idxA, idxB)
+	let bA = bodies[idxA]
+	let bB = bodies[idxB]
+	let rA = QuatRotateUnit(SafeQuatNormalize(bA.rotation), j.localAnchorA)
+	let rB = QuatRotateUnit(SafeQuatNormalize(bB.rotation), j.localAnchorB)
+	let invMA = if IsDynamicBody(bA) { bA.invMass } else { 0.0 }
+	let invMB = if IsDynamicBody(bB) { bB.invMass } else { 0.0 }
+	let invIA = if invMA > 0.0 {
+		bA.worldInvInertia
+	} else {
+		vecmath.Mat3.Zero()
+	}
+	let invIB = if invMB > 0.0 {
+		bB.worldInvInertia
+	} else {
+		vecmath.Mat3.Zero()
+	}
+	let gamma = j.compliance / dt
+	let invK = match ComputePointEffectiveMass(invMA, invMB, invIA, invIB, rA, rB, gamma) {
+		.Some(m) => m
+		.None => {
+			j.impulse = vecmath.Vec3.Zero()
+			return inactive
+		}
+	}
+	let err = bB.position.Add(rB).Sub(bA.position.Add(rA))
+	let beta = ClampF64(j.baumgarteBeta, 0.0, 1.0)
+	let bias = ClampVec3Len(err.Scale(beta / dt), maxBias)
+	let ws = ClampVec3Len(j.impulse.Scale(warmScale), maxImp)
+	j.impulse = ws
+	if ws.LenSq() > 0.0 {
+		ApplyJointLinearImpulse(var bodies, idxA, idxB, rA, rB, ws)
+	}
+	PreparedBallSocket{
+		active: true
+		idxA: idxA
+		idxB: idxB
+		rA: rA
+		rB: rB
+		invK: invK
+		bias: bias
+		gamma: gamma
+	}
+}
+
+fun IterateBallSocketJoint(var bodies: List[Body3d], p: PreparedBallSocket, var j: BallSocketJoint, maxImp: F64) {
+	let bA = bodies[p.idxA]
+	let bB = bodies[p.idxB]
+	let vA = bA.linearVelocity.Add(bA.angularVelocity.Cross(p.rA))
+	let vB = bB.linearVelocity.Add(bB.angularVelocity.Cross(p.rB))
+	let rhs = vB.Sub(vA).Add(p.bias).Add(j.impulse.Scale(p.gamma))
+	let dP = p.invK.MulVec3(-rhs)
+	if !IsFiniteVec3(dP) {
+		return
+	}
+	let old = j.impulse
+	let next = ClampVec3Len(old.Add(dP), maxImp)
+	let apply = next.Sub(old)
+	j.impulse = next
+	if apply.LenSq() > 0.0 {
+		ApplyJointLinearImpulse(var bodies, p.idxA, p.idxB, p.rA, p.rB, apply)
+	}
+}

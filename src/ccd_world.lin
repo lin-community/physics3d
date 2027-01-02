@@ -1,0 +1,410 @@
+//! BVH-accelerated world CCD sphere sweep helpers and AABB edge/corner refinement primitives.
+
+import core.math
+import vecmath
+
+/// BVH-accelerated read-only CCD sweep of a sphere over all live bodies in `world` (`--race` safe).
+/// Skips `ignoreBody` when valid so dynamic projectiles do not self-intersect.
+pub fun SweepSphereWorld(
+	world: World3d,
+	center: vecmath.Vec3,
+	radius: F64,
+	delta: vecmath.Vec3,
+	ignoreBody: BodyId3d,
+) -> CcdHit {
+	SweepSphereBvh(world.bodies, world.bvh, center, radius, delta, ignoreBody)
+}
+
+fun SweepSphereBvh(
+	bodies: List[Body3d],
+	bvh: DynamicBvh3d,
+	center: vecmath.Vec3,
+	radius: F64,
+	delta: vecmath.Vec3,
+	ignoreBody: BodyId3d,
+) -> CcdHit {
+	if !IsFiniteVec3(center) || !IsFiniteVec3(delta) || !IsFiniteF64(radius) || radius < 0.0 || bvh.root < 0 {
+		return CcdHit.Miss()
+	}
+	let endPos = center.Add(delta)
+	let rVec = vecmath.Vec3.Splat(radius)
+	let sweptAabb = vecmath.Aabb3{ min: center.Min(endPos).Sub(rVec); max: center.Max(endPos).Add(rVec) }
+
+	var best = CcdHit.Miss()
+	var bestToi: F64 = 1.0
+	var stackArr: Array[I32, 64] = Array.Zero()
+	var sp: I64 = 1
+	stackArr[0] = bvh.root
+	var overflow: ?List[I32] = .None
+	var hasOverflow = false
+	let deltaLen = delta.Len()
+	let unitDir = if deltaLen > P3D_EPS {
+		delta.Scale(1.0 / deltaLen)
+	} else {
+		vecmath.Vec3.UnitX()
+	}
+
+	for sp > 0 || hasOverflow {
+		let idx = if sp > 0 {
+			sp -= 1
+			stackArr[sp]
+		} else {
+			PopBvhOverflow(var overflow, var hasOverflow)
+		}
+		if idx < 0 {
+			break
+		}
+		let node = bvh.nodes[idx as I64]
+		if !node.aabb.Intersects(sweptAabb) {
+			continue
+		}
+		if BvhIsLeaf(node) {
+			let bIdx = node.bodyIdx
+			if bIdx < 0 || bIdx as I64 >= bodies.Len() {
+				continue
+			}
+			let body = bodies[bIdx as I64]
+			if !body.alive {
+				continue
+			}
+			let id = BodyId3d{ index: bIdx; generation: body.generation }
+			if ignoreBody.IsValid() && id.Equals(ignoreBody) {
+				continue
+			}
+			let hit = SweepSphereAgainstBody(id, body, center, radius, delta, unitDir, deltaLen, bestToi)
+			if hit.hit && (!best.hit || hit.toi < best.toi) {
+				best = hit
+				bestToi = hit.toi
+			}
+			continue
+		}
+		if sp < 64 {
+			stackArr[sp] = node.left
+			sp += 1
+		} else {
+			PushBvhOverflow(var overflow, var hasOverflow, node.left)
+		}
+		if sp < 64 {
+			stackArr[sp] = node.right
+			sp += 1
+		} else {
+			PushBvhOverflow(var overflow, var hasOverflow, node.right)
+		}
+	}
+	best
+}
+
+def World3d {
+	/// Performs a read-only BVH-accelerated CCD sphere sweep over all live bodies in `self`.
+	pub fun SweepSphereCcd(
+		self,
+		center: vecmath.Vec3,
+		radius: F64,
+		delta: vecmath.Vec3,
+		ignoreBody: BodyId3d,
+	) -> CcdHit {
+		SweepSphereBvh(self.bodies, self.bvh, center, radius, delta, ignoreBody)
+	}
+
+	/// Advances a dynamic sphere body by `dtSec` using exact CCD TOI clamping so fast projectiles
+	/// cannot tunnel through thin static/dynamic barriers.
+	pub fun AdvanceSphereBodyCcd(var self, id: BodyId3d, dtSec: F64) -> CcdHit {
+		if !self.IsLiveBody(id) || !IsFiniteF64(dtSec) || !(dtSec > 0.0) {
+			return CcdHit.Miss()
+		}
+		var b = self.bodies[id.index as I64]
+		if !IsDynamicBody(b) {
+			return CcdHit.Miss()
+		}
+		let radius = match b.collider {
+			.Sphere{ radius: r } => r
+			_ => return CcdHit.Miss()
+		}
+		let delta = b.linearVelocity.Scale(dtSec)
+		let hit = SweepSphereBvh(self.bodies, self.bvh, b.position, radius, delta, id)
+		if !hit.hit {
+			b.position = b.position.Add(delta)
+		} else if !hit.initialOverlap {
+			let safeToi = ClampF64(hit.toi - 1e-4, 0.0, 1.0)
+			b.position = b.position.Add(delta.Scale(safeToi))
+			let vn = b.linearVelocity.Dot(hit.normal)
+			if vn < 0.0 {
+				let e = ClampF64(b.restitution, 0.0, 1.0)
+				b.linearVelocity = b.linearVelocity.Sub(hit.normal.Scale((1.0 + e) * vn))
+			}
+		}
+		b.sleeping = false
+		b.sleepTimer = 0.0
+		let tight = b.collider.ComputeWorldAabb(b.position, b.rotation)
+		_ = self.bvh.Update(b.bvhNode, tight, delta, self.options.fatAabbMargin, self.options.aabbPredictScale)
+		self.bodies[id.index as I64] = b
+		hit
+	}
+}
+
+@NoGC
+fun SweepSphereAgainstBody(
+	bodyId: BodyId3d,
+	body: Body3d,
+	center: vecmath.Vec3,
+	radius: F64,
+	delta: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	deltaLen: F64,
+	maxToi: F64,
+) -> CcdHit {
+	match body.collider {
+		.Sphere{ radius: bR } => {
+			var h = SweepSphereSphere(center, radius, delta, body.position, bR, vecmath.Vec3.Zero())
+			if h.hit && h.toi <= maxToi {
+				h.bodyId = bodyId
+				return h
+			}
+			CcdHit.Miss()
+		}
+		.Box{ halfExtents: he } => {
+			let q = SafeQuatNormalize(body.rotation)
+			let qInv = q.Conjugate()
+			let lc = QuatRotateUnit(qInv, center.Sub(body.position))
+			let ld = QuatRotateUnit(qInv, delta)
+			var h = SweepSphereAabb(lc, radius, ld, -he, he)
+			if h.hit && h.toi <= maxToi {
+				h.point = QuatRotateUnit(q, h.point).Add(body.position)
+				h.normal = SafeNormalizeOr(QuatRotateUnit(q, h.normal), SafeNormalizeOr(-delta, vecmath.Vec3.UnitY()))
+				h.bodyId = bodyId
+				return h
+			}
+			CcdHit.Miss()
+		}
+		_ => {
+			if deltaLen <= P3D_EPS {
+				let rot = QuatToMat3Unit(SafeQuatNormalize(body.rotation))
+				let dn = ClosestDistToExpandedCollider(body.collider, body.position, rot, radius, center)
+				if dn.0 <= 0.0 {
+					return CcdHit{
+						hit: true
+						toi: 0.0
+						point: center.Sub(dn.1.Scale(radius))
+						normal: dn.1
+						initialOverlap: true
+						bodyId: bodyId
+					}
+				}
+				return CcdHit.Miss()
+			}
+			let rh = RaycastExpandedBody(bodyId, body, center, unitDir, deltaLen * maxToi, radius)
+			if !rh.hit {
+				return CcdHit.Miss()
+			}
+			let toi = ClampF64(rh.distance / deltaLen, 0.0, 1.0)
+			CcdHit{
+				hit: true
+				toi: toi
+				point: rh.point
+				normal: rh.normal
+				initialOverlap: rh.distance <= P3D_EPS
+				bodyId: bodyId
+			}
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun NearestAabbFaceNormal(p: vecmath.Vec3, lo: vecmath.Vec3, hi: vecmath.Vec3) -> vecmath.Vec3 {
+	let dxLo = math.Abs(p.x - lo.x)
+	let dxHi = math.Abs(hi.x - p.x)
+	let dyLo = math.Abs(p.y - lo.y)
+	let dyHi = math.Abs(hi.y - p.y)
+	let dzLo = math.Abs(p.z - lo.z)
+	let dzHi = math.Abs(hi.z - p.z)
+	var best = dxLo
+	var n = vecmath.Vec3.New(-1.0, 0.0, 0.0)
+	if dxHi < best {
+		best = dxHi
+		n = vecmath.Vec3.New(1.0, 0.0, 0.0)
+	}
+	if dyLo < best {
+		best = dyLo
+		n = vecmath.Vec3.New(0.0, -1.0, 0.0)
+	}
+	if dyHi < best {
+		best = dyHi
+		n = vecmath.Vec3.New(0.0, 1.0, 0.0)
+	}
+	if dzLo < best {
+		best = dzLo
+		n = vecmath.Vec3.New(0.0, 0.0, -1.0)
+	}
+	if dzHi < best {
+		n = vecmath.Vec3.New(0.0, 0.0, 1.0)
+	}
+	n
+}
+
+@Inline
+@NoGC
+fun AxisNormalFromHit(hitAxis: I64, hitSign: F64, dir: vecmath.Vec3) -> vecmath.Vec3 {
+	if hitAxis == 0 {
+		vecmath.Vec3.New(hitSign, 0.0, 0.0)
+	} else if hitAxis == 1 {
+		vecmath.Vec3.New(0.0, hitSign, 0.0)
+	} else if hitAxis == 2 {
+		vecmath.Vec3.New(0.0, 0.0, hitSign)
+	} else {
+		SafeNormalizeOr(-dir, vecmath.Vec3.UnitY())
+	}
+}
+
+@Inline
+@NoGC
+fun TestFaceRectX(
+	c: vecmath.Vec3,
+	d: vecmath.Vec3,
+	planeX: F64,
+	minY: F64,
+	maxY: F64,
+	minZ: F64,
+	maxZ: F64,
+	var bestT: F64,
+) {
+	let t = (planeX - c.x) / d.x
+	if t >= 0.0 && t <= 1.0 && t < bestT {
+		let y = c.y + d.y * t
+		let z = c.z + d.z * t
+		if y >= minY && y <= maxY && z >= minZ && z <= maxZ {
+			bestT = t
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun TestFaceRectY(
+	c: vecmath.Vec3,
+	d: vecmath.Vec3,
+	planeY: F64,
+	minX: F64,
+	maxX: F64,
+	minZ: F64,
+	maxZ: F64,
+	var bestT: F64,
+) {
+	let t = (planeY - c.y) / d.y
+	if t >= 0.0 && t <= 1.0 && t < bestT {
+		let x = c.x + d.x * t
+		let z = c.z + d.z * t
+		if x >= minX && x <= maxX && z >= minZ && z <= maxZ {
+			bestT = t
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun TestFaceRectZ(
+	c: vecmath.Vec3,
+	d: vecmath.Vec3,
+	planeZ: F64,
+	minX: F64,
+	maxX: F64,
+	minY: F64,
+	maxY: F64,
+	var bestT: F64,
+) {
+	let t = (planeZ - c.z) / d.z
+	if t >= 0.0 && t <= 1.0 && t < bestT {
+		let x = c.x + d.x * t
+		let y = c.y + d.y * t
+		if x >= minX && x <= maxX && y >= minY && y <= maxY {
+			bestT = t
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun TestAxisCylinder(
+	o1: F64,
+	o2: F64,
+	d1: F64,
+	d2: F64,
+	oA: F64,
+	dA: F64,
+	minA: F64,
+	maxA: F64,
+	rSq: F64,
+	var bestT: F64,
+) {
+	let a = d1 * d1 + d2 * d2
+	if !(a > P3D_LEN_SQ_EPS) {
+		return
+	}
+	let b = o1 * d1 + o2 * d2
+	if b >= 0.0 {
+		return
+	}
+	let c = o1 * o1 + o2 * o2 - rSq
+	let disc = b * b - a * c
+	if disc < 0.0 {
+		return
+	}
+	let t = (-b - math.Sqrt(disc)) / a
+	if t >= 0.0 && t <= 1.0 && t < bestT {
+		let axisPos = oA + dA * t
+		if axisPos >= minA && axisPos <= maxA {
+			bestT = t
+		}
+	}
+}
+
+@NoGC
+fun TestEdgeCylinders(c: vecmath.Vec3, d: vecmath.Vec3, lo: vecmath.Vec3, hi: vecmath.Vec3, rSq: F64, var bestT: F64) {
+	TestAxisCylinder(c.y - lo.y, c.z - lo.z, d.y, d.z, c.x, d.x, lo.x, hi.x, rSq, var bestT)
+	TestAxisCylinder(c.y - hi.y, c.z - lo.z, d.y, d.z, c.x, d.x, lo.x, hi.x, rSq, var bestT)
+	TestAxisCylinder(c.y - lo.y, c.z - hi.z, d.y, d.z, c.x, d.x, lo.x, hi.x, rSq, var bestT)
+	TestAxisCylinder(c.y - hi.y, c.z - hi.z, d.y, d.z, c.x, d.x, lo.x, hi.x, rSq, var bestT)
+	TestAxisCylinder(c.x - lo.x, c.z - lo.z, d.x, d.z, c.y, d.y, lo.y, hi.y, rSq, var bestT)
+	TestAxisCylinder(c.x - hi.x, c.z - lo.z, d.x, d.z, c.y, d.y, lo.y, hi.y, rSq, var bestT)
+	TestAxisCylinder(c.x - lo.x, c.z - hi.z, d.x, d.z, c.y, d.y, lo.y, hi.y, rSq, var bestT)
+	TestAxisCylinder(c.x - hi.x, c.z - hi.z, d.x, d.z, c.y, d.y, lo.y, hi.y, rSq, var bestT)
+	TestAxisCylinder(c.x - lo.x, c.y - lo.y, d.x, d.y, c.z, d.z, lo.z, hi.z, rSq, var bestT)
+	TestAxisCylinder(c.x - hi.x, c.y - lo.y, d.x, d.y, c.z, d.z, lo.z, hi.z, rSq, var bestT)
+	TestAxisCylinder(c.x - lo.x, c.y - hi.y, d.x, d.y, c.z, d.z, lo.z, hi.z, rSq, var bestT)
+	TestAxisCylinder(c.x - hi.x, c.y - hi.y, d.x, d.y, c.z, d.z, lo.z, hi.z, rSq, var bestT)
+}
+
+@Inline
+@NoGC
+fun TestCornerSphere(c: vecmath.Vec3, d: vecmath.Vec3, corner: vecmath.Vec3, a: F64, rSq: F64, var bestT: F64) {
+	let oc = c.Sub(corner)
+	let b = oc.Dot(d)
+	if b >= 0.0 {
+		return
+	}
+	let cc = oc.Dot(oc) - rSq
+	let disc = b * b - a * cc
+	if disc < 0.0 {
+		return
+	}
+	let t = (-b - math.Sqrt(disc)) / a
+	if t >= 0.0 && t <= 1.0 && t < bestT {
+		bestT = t
+	}
+}
+
+@NoGC
+fun TestCornerSpheres(c: vecmath.Vec3, d: vecmath.Vec3, lo: vecmath.Vec3, hi: vecmath.Vec3, rSq: F64, var bestT: F64) {
+	let a = d.Dot(d)
+	if !(a > P3D_LEN_SQ_EPS) {
+		return
+	}
+	TestCornerSphere(c, d, vecmath.Vec3.New(lo.x, lo.y, lo.z), a, rSq, var bestT)
+	TestCornerSphere(c, d, vecmath.Vec3.New(hi.x, lo.y, lo.z), a, rSq, var bestT)
+	TestCornerSphere(c, d, vecmath.Vec3.New(lo.x, hi.y, lo.z), a, rSq, var bestT)
+	TestCornerSphere(c, d, vecmath.Vec3.New(hi.x, hi.y, lo.z), a, rSq, var bestT)
+	TestCornerSphere(c, d, vecmath.Vec3.New(lo.x, lo.y, hi.z), a, rSq, var bestT)
+	TestCornerSphere(c, d, vecmath.Vec3.New(hi.x, lo.y, hi.z), a, rSq, var bestT)
+	TestCornerSphere(c, d, vecmath.Vec3.New(lo.x, hi.y, hi.z), a, rSq, var bestT)
+	TestCornerSphere(c, d, vecmath.Vec3.New(hi.x, hi.y, hi.z), a, rSq, var bestT)
+}

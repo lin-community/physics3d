@@ -1,0 +1,546 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import vecmath
+
+/// Layer 3 concurrency test placed FIRST in file (per Spec 21 C19).
+/// Spawns 4 concurrent tasks running read-only CCD queries on a shared `World3d`
+/// plus independent `JointSet` PGS simulations under `--race`.
+@Test
+fun TestCcdAndJointsConcurrentRace(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	var shared = MustWorld(opts)
+	_ = MustAdd(
+		var shared,
+		Body3d.Static(.Box{ halfExtents: vecmath.Vec3.New(0.05, 5.0, 5.0) }, vecmath.Vec3.New(0.0, 0.0, 0.0)),
+	)
+	_ = MustAdd(var shared, Body3d.Static(.Sphere{ radius: 0.75 }, vecmath.Vec3.New(3.0, 1.0, 0.0)))
+
+	let workers: List[Task[I64]] = []
+	var wid: I64 = 0
+	for wid < 4 {
+		let lane = wid
+		let task = spawn {
+			var hits: I64 = 0
+			var k: I64 = 0
+			for k < 100 {
+				let yOff = (lane as F64 - 1.5) * 0.4
+				let hW = shared.SweepSphereCcd(
+					vecmath.Vec3.New(-3.0, yOff, 0.0),
+					0.2,
+					vecmath.Vec3.New(6.0, 0.0, 0.0),
+					BodyId3d.Invalid(),
+				)
+				if hW.hit {
+					hits += 1
+				}
+				let hO = RayObb(
+					vecmath.Vec3.New(-2.0, yOff, 0.0),
+					vecmath.Vec3.UnitX(),
+					10.0,
+					vecmath.Vec3.New(2.0, 0.0, 0.0),
+					vecmath.Quat.FromAxisAngle(vecmath.Vec3.UnitY(), 0.5),
+					vecmath.Vec3.New(1.0, 2.0, 1.0),
+				)
+				if hO.hit {
+					hits += 1
+				}
+				k += 1
+			}
+			// Independent joint solver instance per task
+			var jOpts = Physics3dOptions.Default()
+			jOpts.enableSleeping = false
+			var lw = MustWorld(jOpts)
+			let aId = MustAdd(var lw, Body3d.Static(.Sphere{ radius: 0.2 }, vecmath.Vec3.New(0.0, 4.0, 0.0)))
+			let bId = MustAdd(
+				var lw,
+				Body3d.Dynamic(
+					.Box{ halfExtents: vecmath.Vec3.New(0.3, 0.3, 0.3) },
+					vecmath.Vec3.New(1.5, 4.0, 0.0),
+					1.0,
+				),
+			)
+			var js = JointSet.New()
+			_ = js.AddDistance(DistanceJoint.Fixed(aId, bId, vecmath.Vec3.Zero(), vecmath.Vec3.Zero(), 1.5))
+			let cfg = JointSolverConfig.Default()
+			var s: I64 = 0
+			for s < 30 {
+				match lw.StepWithJoints(var js, 1.0 / 60.0, cfg) {
+					.Ok(_) => {}
+					.Err(e) => panic ("race StepWithJoints failed: " + e.ToString())
+				}
+				s += 1
+			}
+			let bob = MustGet(lw, bId)
+			if IsFiniteVec3(bob.position) &&
+					math.Abs(bob.position.Sub(vecmath.Vec3.New(0.0, 4.0, 0.0)).Len() - 1.5) < 0.05 {
+				hits += 1
+			}
+			hits
+		}
+		workers.Push(task)
+		wid += 1
+	}
+
+	var total: I64 = 0
+	var i: I64 = 0
+	for i < workers.Len() {
+		total += workers[i].Join()
+		i += 1
+	}
+	t.Equal(total, 804)
+}
+
+@Test
+fun TestCcdSweepSpherePlaneAndSphere(t: ^testing.Test) {
+	// Fast sphere vs thin plane y = 0
+	let hp = SweepSpherePlane(
+		vecmath.Vec3.New(0.0, 10.0, 0.0),
+		0.5,
+		vecmath.Vec3.New(0.0, -50.0, 0.0),
+		vecmath.Vec3.UnitY(),
+		0.0,
+	)
+	t.Assert(hp.hit)
+	t.Assert(!hp.initialOverlap)
+	t.Assert(math.Abs(hp.toi - 0.19) < 1e-9)
+	t.Assert(hp.point.ApproxEq(vecmath.Vec3.Zero()))
+	t.Assert(hp.normal.ApproxEq(vecmath.Vec3.UnitY()))
+
+	// Back-side approach against unnormalized plane 2y = 4 (y = 2)
+	let hb = SweepSpherePlane(
+		vecmath.Vec3.New(0.0, -10.0, 0.0),
+		0.5,
+		vecmath.Vec3.New(0.0, 40.0, 0.0),
+		vecmath.Vec3.New(0.0, 2.0, 0.0),
+		4.0,
+	)
+	t.Assert(hb.hit)
+	t.Assert(!hb.initialOverlap)
+	t.Assert(math.Abs(hb.toi - 0.2875) < 1e-9)
+	t.Assert(hb.normal.ApproxEq(vecmath.Vec3.New(0.0, -1.0, 0.0)))
+
+	// Initial overlap with plane
+	let ho = SweepSpherePlane(
+		vecmath.Vec3.New(0.0, 0.2, 0.0),
+		0.5,
+		vecmath.Vec3.New(0.0, -1.0, 0.0),
+		vecmath.Vec3.UnitY(),
+		0.0,
+	)
+	t.Assert(ho.hit)
+	t.Assert(ho.initialOverlap)
+	t.Equal(ho.toi, 0.0)
+
+	// Moving away from plane misses
+	let hm = SweepSpherePlane(
+		vecmath.Vec3.New(0.0, 5.0, 0.0),
+		0.5,
+		vecmath.Vec3.New(0.0, 10.0, 0.0),
+		vecmath.Vec3.UnitY(),
+		0.0,
+	)
+	t.Assert(!hm.hit)
+
+	// Moving sphere-sphere exact quadratic TOI
+	let hs = SweepSphereSphere(
+		vecmath.Vec3.New(-5.0, 0.0, 0.0),
+		0.5,
+		vecmath.Vec3.New(10.0, 0.0, 0.0),
+		vecmath.Vec3.New(5.0, 0.0, 0.0),
+		1.0,
+		vecmath.Vec3.New(-10.0, 0.0, 0.0),
+	)
+	t.Assert(hs.hit)
+	t.Assert(!hs.initialOverlap)
+	t.Assert(math.Abs(hs.toi - 0.425) < 1e-9)
+	t.Assert(hs.normal.ApproxEq(vecmath.Vec3.New(-1.0, 0.0, 0.0)))
+
+	// Initial overlap spheres + grazing miss
+	let hso = SweepSphereSphere(
+		vecmath.Vec3.New(0.0, 0.0, 0.0),
+		1.0,
+		vecmath.Vec3.UnitX(),
+		vecmath.Vec3.New(0.5, 0.0, 0.0),
+		1.0,
+		vecmath.Vec3.Zero(),
+	)
+	t.Assert(hso.hit && hso.initialOverlap && hso.toi == 0.0)
+	let hsm = SweepSphereSphere(
+		vecmath.Vec3.New(-5.0, 3.0, 0.0),
+		0.5,
+		vecmath.Vec3.New(10.0, 0.0, 0.0),
+		vecmath.Vec3.New(0.0, 0.0, 0.0),
+		1.0,
+		vecmath.Vec3.Zero(),
+	)
+	t.Assert(!hsm.hit)
+}
+
+@Test
+fun TestCcdSweepSphereAabbAndAntiTunneling(t: ^testing.Test) {
+	// 1. Flat face hit on thin wall
+	let wallMin = vecmath.Vec3.New(-0.02, -5.0, -5.0)
+	let wallMax = vecmath.Vec3.New(0.02, 5.0, 5.0)
+	let hf = SweepSphereAabb(vecmath.Vec3.New(-5.0, 0.0, 0.0), 0.5, vecmath.Vec3.New(20.0, 0.0, 0.0), wallMin, wallMax)
+	t.Assert(hf.hit && !hf.initialOverlap)
+	t.Assert(math.Abs(hf.toi - 0.224) < 1e-9)
+	t.Assert(hf.normal.ApproxEq(vecmath.Vec3.New(-1.0, 0.0, 0.0)))
+
+	// 2. Exact edge hit
+	let bMin = vecmath.Vec3.New(-0.5, -0.5, -0.5)
+	let bMax = vecmath.Vec3.New(0.5, 0.5, 0.5)
+	let edgeCenter = vecmath.Vec3.New(-2.0, 1.4, 0.0)
+	let edgeDelta = vecmath.Vec3.New(4.0, 0.0, 0.0)
+	let he = SweepSphereAabb(edgeCenter, 1.0, edgeDelta, bMin, bMax)
+	t.Assert(he.hit && !he.initialOverlap)
+	let hitPosE = edgeCenter.Add(edgeDelta.Scale(he.toi))
+	t.Assert(math.Abs(hitPosE.Sub(he.point).Len() - 1.0) < 1e-6)
+
+	// 3. Exact corner hit
+	let cornerC = vecmath.Vec3.New(2.0, 2.0, 2.0)
+	let cornerD = vecmath.Vec3.New(-3.0, -3.0, -3.0)
+	let hc = SweepSphereAabb(cornerC, 0.5, cornerD, bMin, bMax)
+	t.Assert(hc.hit && !hc.initialOverlap)
+	let hitPosC = cornerC.Add(cornerD.Scale(hc.toi))
+	t.Assert(math.Abs(hitPosC.Sub(vecmath.Vec3.New(0.5, 0.5, 0.5)).Len() - 0.5) < 1e-6)
+
+	// 4. Corner dead-zone miss (enters expanded AABB [-1.5,1.5]^3 corner without hitting rounded box)
+	let deadMiss = SweepSphereAabb(vecmath.Vec3.New(1.3, 1.6, 0.0), 1.0, vecmath.Vec3.New(0.3, -0.3, 0.0), bMin, bMax)
+	t.Assert(!deadMiss.hit)
+
+	// 5. Starting inside expanded AABB corner dead-zone and moving inward hits edge exactly
+	let dzC = vecmath.Vec3.New(1.8, 1.8, 0.0)
+	let dzD = vecmath.Vec3.New(-2.0, -2.0, 0.0)
+	let dzHit = SweepSphereAabb(dzC, 1.0, dzD, vecmath.Vec3.New(-1.0, -1.0, -1.0), vecmath.Vec3.New(1.0, 1.0, 1.0))
+	t.Assert(dzHit.hit && !dzHit.initialOverlap)
+	let dzPos = dzC.Add(dzD.Scale(dzHit.toi))
+	t.Assert(math.Abs(dzPos.Sub(vecmath.Vec3.New(1.0, 1.0, 0.0)).Len() - 1.0) < 1e-6)
+
+	// 6. Initial overlap inside AABB
+	let hi = SweepSphereAabb(vecmath.Vec3.Zero(), 0.25, vecmath.Vec3.UnitX(), bMin, bMax)
+	t.Assert(hi.hit && hi.initialOverlap && hi.toi == 0.0)
+
+	// 7. World anti-tunneling: fast bullet (200 m/s) cannot tunnel through 2cm thin wall
+	var opts = Physics3dOptions.Default()
+	opts.gravity = vecmath.Vec3.Zero()
+	opts.enableSleeping = false
+	var w = MustWorld(opts)
+	let wallId = MustAdd(
+		var w,
+		Body3d.Static(.Box{ halfExtents: vecmath.Vec3.New(0.01, 5.0, 5.0) }, vecmath.Vec3.Zero()),
+	)
+	let bulletId = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.2 }
+		position: vecmath.Vec3.New(-2.0, 0.0, 0.0)
+		linearVelocity: vecmath.Vec3.New(200.0, 0.0, 0.0)
+		mass: 1.0
+		restitution: 0.8
+	})
+	let ccdRes = w.AdvanceSphereBodyCcd(bulletId, 1.0 / 60.0)
+	t.Assert(ccdRes.hit && !ccdRes.initialOverlap)
+	t.Assert(ccdRes.bodyId.Equals(wallId))
+	let bAfter = MustGet(w, bulletId)
+	t.Assert(bAfter.position.x < -0.2)
+	t.Assert(bAfter.linearVelocity.x < 0.0)
+}
+
+@Test
+fun TestCcdRayObbRotated(t: ^testing.Test) {
+	let q = vecmath.Quat.FromAxisAngle(vecmath.Vec3.UnitY(), vecmath.PI * 0.25)
+	let center = vecmath.Vec3.New(4.0, 0.0, 0.0)
+	let he = vecmath.Vec3.New(1.0, 1.0, 1.0)
+
+	// Hit rotated diamond corner-on along +X: distance = 4.0 - sqrt(2)
+	let h = RayObb(vecmath.Vec3.Zero(), vecmath.Vec3.UnitX(), 10.0, center, q, he)
+	t.Assert(h.hit && !h.initialOverlap)
+	let expectedT = 4.0 - math.Sqrt(2.0)
+	t.Assert(math.Abs(h.toi - expectedT) < 1e-6)
+	t.Assert(math.Abs(h.normal.Len() - 1.0) < 1e-9)
+	t.Assert(h.normal.x < -0.5)
+
+	// Miss past rotated OBB (at z = 1.45 > sqrt(2) ~= 1.414)
+	let miss = RayObb(vecmath.Vec3.New(0.0, 0.0, 1.45), vecmath.Vec3.UnitX(), 10.0, center, q, he)
+	t.Assert(!miss.hit)
+
+	// Origin inside rotated OBB
+	let inside = RayObb(vecmath.Vec3.New(4.2, 0.1, -0.1), vecmath.Vec3.UnitX(), 10.0, center, q, he)
+	t.Assert(inside.hit && inside.initialOverlap && inside.toi == 0.0)
+}
+
+fun MustStepJoints(var w: World3d, var joints: JointSet, dt: F64, cfg: JointSolverConfig) {
+	match w.StepWithJoints(var joints, dt, cfg) {
+		.Ok(_) => {}
+		.Err(e) => panic ("StepWithJoints failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestDistanceJointPendulumAndRange(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	var w = MustWorld(opts)
+
+	let pivotPos = vecmath.Vec3.New(0.0, 5.0, 0.0)
+	let pivot = MustAdd(var w, Body3d.Static(.Sphere{ radius: 0.1 }, pivotPos))
+	let bob = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Sphere{ radius: 0.25 }
+		position: vecmath.Vec3.New(2.0, 5.0, 0.0)
+		mass: 1.0
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+
+	var joints = JointSet.New()
+	_ = joints.AddDistance(DistanceJoint.Fixed(pivot, bob, vecmath.Vec3.Zero(), vecmath.Vec3.Zero(), 2.0))
+	t.Equal(joints.Count(), 1)
+
+	let cfg = JointSolverConfig.Default()
+	var maxErr: F64 = 0.0
+	var minY: F64 = 10.0
+	var s: I64 = 0
+	for s < 90 {
+		MustStepJoints(var w, var joints, 1.0 / 60.0, cfg)
+		let b = MustGet(w, bob)
+		if b.position.y < minY {
+			minY = b.position.y
+		}
+		let err = math.Abs(b.position.Sub(pivotPos).Len() - 2.0)
+		if err > maxErr {
+			maxErr = err
+		}
+		s += 1
+	}
+	if !(minY < 3.2) || !(maxErr < 0.02) {
+		t.Fail("pendulum minY=" + minY.ToString() + " maxErr=" + maxErr.ToString())
+	}
+
+	// Bounded distance joint keeps falling body within maxDistance = 1.5
+	var w2 = MustWorld(opts)
+	let p2 = MustAdd(var w2, Body3d.Static(.Sphere{ radius: 0.1 }, vecmath.Vec3.New(0.0, 3.0, 0.0)))
+	let b2 = MustAdd(var w2, Body3d.Dynamic(.Sphere{ radius: 0.2 }, vecmath.Vec3.New(0.0, 2.5, 0.0), 1.0))
+	var j2 = JointSet.New()
+	_ = j2.AddDistance(DistanceJoint.Range(p2, b2, vecmath.Vec3.Zero(), vecmath.Vec3.Zero(), 0.2, 1.5))
+	s = 0
+	for s < 90 {
+		MustStepJoints(var w2, var j2, 1.0 / 60.0, cfg)
+		s += 1
+	}
+	let dist2 = MustGet(w2, b2).position.Sub(vecmath.Vec3.New(0.0, 3.0, 0.0)).Len()
+	if !(dist2 <= 1.55) {
+		t.Fail("range dist2=" + dist2.ToString())
+	}
+}
+
+@Test
+fun TestBallSocketJointAnchorError(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.enableSleeping = false
+	var w = MustWorld(opts)
+
+	let anchorPos = vecmath.Vec3.New(0.0, 4.0, 0.0)
+	let aId = MustAdd(var w, Body3d.Static(.Box{ halfExtents: vecmath.Vec3.New(0.2, 0.2, 0.2) }, anchorPos))
+	let bId = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.2, 0.2) }
+		position: vecmath.Vec3.New(0.5, 4.0, 0.0)
+		mass: 1.5
+		linearDamping: 0.05
+		angularDamping: 0.05
+	})
+
+	var joints = JointSet.New()
+	let locA = vecmath.Vec3.Zero()
+	let locB = vecmath.Vec3.New(-0.5, 0.0, 0.0)
+	_ = joints.AddBallSocket(BallSocketJoint.New(aId, bId, locA, locB))
+	var cfg = JointSolverConfig.Default()
+	cfg.iterations = 16
+
+	var s: I64 = 0
+	for s < 90 {
+		MustStepJoints(var w, var joints, 1.0 / 60.0, cfg)
+		s += 1
+	}
+	let b = MustGet(w, bId)
+	let worldAnchorB = b.position.Add(QuatRotateUnit(SafeQuatNormalize(b.rotation), locB))
+	let anchorErr = worldAnchorB.Sub(anchorPos).Len()
+	if !(anchorErr < 1e-2) {
+		t.Fail("ballSocket anchorErr=" + anchorErr.ToString())
+	}
+}
+
+@Test
+fun TestHingeJointAxisLimitsAndMotor(t: ^testing.Test) {
+	var opts = Physics3dOptions.Default()
+	opts.gravity = vecmath.Vec3.Zero()
+	opts.enableSleeping = false
+	var w = MustWorld(opts)
+
+	let post = MustAdd(var w, Body3d.Static(.Box{ halfExtents: vecmath.Vec3.New(0.2, 1.0, 0.2) }, vecmath.Vec3.Zero()))
+	let door = MustAdd(var w, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.8, 0.1) }
+		position: vecmath.Vec3.New(0.5, 0.0, 0.0)
+		angularVelocity: vecmath.Vec3.New(4.0, 3.0, 4.0)
+		mass: 2.0
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+
+	var hinge = HingeJoint.New(
+		post,
+		door,
+		vecmath.Vec3.Zero(),
+		vecmath.Vec3.New(-0.5, 0.0, 0.0),
+		vecmath.Vec3.UnitY(),
+		vecmath.Vec3.UnitY(),
+	)
+	hinge.enableLimits = true
+	hinge.minAngle = -0.5
+	hinge.maxAngle = 0.5
+	var joints = JointSet.New()
+	_ = joints.AddHinge(hinge)
+
+	var cfg = JointSolverConfig.Default()
+	cfg.iterations = 20
+	var s: I64 = 0
+	for s < 90 {
+		MustStepJoints(var w, var joints, 1.0 / 60.0, cfg)
+		s += 1
+	}
+
+	let bDoor = MustGet(w, door)
+	let qDoor = SafeQuatNormalize(bDoor.rotation)
+	let doorAxis = QuatRotateUnit(qDoor, vecmath.Vec3.UnitY())
+	let doorAnchor = bDoor.position.Add(QuatRotateUnit(qDoor, vecmath.Vec3.New(-0.5, 0.0, 0.0)))
+	let angle = HingeCurrentAngle(w, joints.hingeJoints[0])
+	if !(doorAnchor.Len() < 1e-2) || !(doorAxis.Dot(vecmath.Vec3.UnitY()) > 0.995) ||
+			!(angle >= 0.35 && angle <= 0.55) {
+		t.Fail("hinge anchorErr=" + doorAnchor.Len().ToString() + " axisDot=" +
+			doorAxis.Dot(vecmath.Vec3.UnitY()).ToString() + " angle=" + angle.ToString())
+	}
+
+	// Motor drive test
+	var wM = MustWorld(opts)
+	let pM = MustAdd(var wM, Body3d.Static(.Sphere{ radius: 0.1 }, vecmath.Vec3.Zero()))
+	let rM = MustAdd(var wM, Body3d{
+		bodyType: .Dynamic
+		collider: .Box{ halfExtents: vecmath.Vec3.New(0.5, 0.2, 0.2) }
+		position: vecmath.Vec3.New(0.5, 0.0, 0.0)
+		mass: 1.0
+		linearDamping: 0.0
+		angularDamping: 0.0
+	})
+	var hm = HingeJoint.New(
+		pM,
+		rM,
+		vecmath.Vec3.Zero(),
+		vecmath.Vec3.New(-0.5, 0.0, 0.0),
+		vecmath.Vec3.UnitY(),
+		vecmath.Vec3.UnitY(),
+	)
+	hm.enableMotor = true
+	hm.motorSpeed = 3.0
+	hm.maxMotorTorque = 25.0
+	var jM = JointSet.New()
+	_ = jM.AddHinge(hm)
+	s = 0
+	for s < 60 {
+		MustStepJoints(var wM, var jM, 1.0 / 60.0, cfg)
+		s += 1
+	}
+	let rotor = MustGet(wM, rM)
+	if !(math.Abs(rotor.angularVelocity.y - 3.0) < 0.15) {
+		t.Fail("hinge motor wy=" + rotor.angularVelocity.y.ToString())
+	}
+}
+
+@Test
+fun TestCcdAndJointsFaultAndNaNGuards(t: ^testing.Test) {
+	let nan = 0.0 / 0.0
+	let inf = 1.0 / 0.0
+	let badV = vecmath.Vec3.New(nan, 0.0, 0.0)
+	let infV = vecmath.Vec3.New(inf, 0.0, 0.0)
+
+	// CCD fail-closed guards
+	t.Assert(!SweepSpherePlane(badV, 0.5, vecmath.Vec3.UnitY(), vecmath.Vec3.UnitY(), 0.0).hit)
+	t.Assert(!SweepSpherePlane(vecmath.Vec3.Zero(), -1.0, vecmath.Vec3.UnitY(), vecmath.Vec3.UnitY(), 0.0).hit)
+	t.Assert(!SweepSpherePlane(vecmath.Vec3.Zero(), 0.5, vecmath.Vec3.UnitY(), vecmath.Vec3.Zero(), 0.0).hit)
+	t.Assert(!SweepSphereAabb(infV, 0.5, vecmath.Vec3.UnitX(), vecmath.Vec3.Zero(), vecmath.Vec3.One()).hit)
+	t.Assert(!SweepSphereAabb(vecmath.Vec3.Zero(), -0.1, vecmath.Vec3.UnitX(), vecmath.Vec3.Zero(), vecmath.Vec3.One()).hit)
+	t.Assert(!SweepSphereAabb(vecmath.Vec3.Zero(), 0.5, vecmath.Vec3.UnitX(), vecmath.Vec3.One(), vecmath.Vec3.Zero()).hit)
+	t.Assert(!SweepSphereSphere(vecmath.Vec3.Zero(), -0.5, vecmath.Vec3.UnitX(), vecmath.Vec3.One(), 0.5, vecmath.Vec3.Zero()).hit)
+	t.Assert(!SweepSphereSphere(badV, 0.5, vecmath.Vec3.UnitX(), vecmath.Vec3.One(), 0.5, vecmath.Vec3.Zero()).hit)
+	t.Assert(!RayObb(
+		vecmath.Vec3.Zero(),
+		vecmath.Vec3.Zero(),
+		10.0,
+		vecmath.Vec3.One(),
+		vecmath.Quat.Identity(),
+		vecmath.Vec3.One(),
+	).hit)
+	t.Assert(!RayObb(
+		vecmath.Vec3.Zero(),
+		vecmath.Vec3.UnitX(),
+		-1.0,
+		vecmath.Vec3.One(),
+		vecmath.Quat.Identity(),
+		vecmath.Vec3.One(),
+	).hit)
+	t.Assert(!RayObb(
+		vecmath.Vec3.Zero(),
+		vecmath.Vec3.UnitX(),
+		10.0,
+		vecmath.Vec3.One(),
+		vecmath.Quat.Identity(),
+		vecmath.Vec3.New(-1.0, 1.0, 1.0),
+	).hit)
+	t.Assert(!RayObb(badV, vecmath.Vec3.UnitX(), 10.0, vecmath.Vec3.One(), vecmath.Quat.Identity(), vecmath.Vec3.One()).hit)
+
+	// Joint solver fault/NaN/degenerate guards
+	var w = MustWorld(Physics3dOptions.Default())
+	let s1 = MustAdd(var w, Body3d.Static(.Sphere{ radius: 0.5 }, vecmath.Vec3.Zero()))
+	let s2 = MustAdd(var w, Body3d.Static(.Sphere{ radius: 0.5 }, vecmath.Vec3.New(2.0, 0.0, 0.0)))
+	let d1 = MustAdd(var w, Body3d.Dynamic(.Sphere{ radius: 0.5 }, vecmath.Vec3.New(0.0, 3.0, 0.0), 1.0))
+	let badBody = MustAdd(var w, Body3d.Dynamic(.Sphere{ radius: 0.5 }, vecmath.Vec3.New(5.0, 0.0, 0.0), 1.0))
+	var corrupt = w.bodies[badBody.index as I64]
+	corrupt.position = badV
+	corrupt.linearVelocity = infV
+	w.bodies[badBody.index as I64] = corrupt
+
+	var js = JointSet.New()
+	// Static-static, out-of-range, self-joint, corrupted NaN body, and NaN joint parameters
+	_ = js.AddDistance(DistanceJoint.Fixed(s1, s2, vecmath.Vec3.Zero(), vecmath.Vec3.Zero(), 2.0))
+	_ = js.AddDistance(DistanceJoint.Fixed(d1, BodyId3d{ index: 999; generation: 0u32 }, vecmath.Vec3.Zero(), vecmath.Vec3.Zero(), 1.0))
+	_ = js.AddBallSocket(BallSocketJoint.New(d1, d1, vecmath.Vec3.Zero(), vecmath.Vec3.Zero()))
+	_ = js.AddBallSocket(BallSocketJoint.New(d1, badBody, badV, vecmath.Vec3.Zero()))
+	var badHinge = HingeJoint.New(
+		s1,
+		d1,
+		vecmath.Vec3.Zero(),
+		vecmath.Vec3.Zero(),
+		vecmath.Vec3.UnitY(),
+		vecmath.Vec3.UnitY(),
+	)
+	badHinge.localAxisA = vecmath.Vec3.Zero()
+	badHinge.linearImpulse = badV
+	badHinge.angularImpulse1 = nan
+	_ = js.AddHinge(badHinge)
+
+	let cfg = JointSolverConfig.Default()
+	SolveJoints(var w, var js, 0.0, cfg)
+	SolveJoints(var w, var js, -0.016, cfg)
+	SolveJoints(var w, var js, nan, cfg)
+	SolveJoints(var w, var js, 1.0 / 60.0, cfg)
+
+	let healthy = MustGet(w, d1)
+	t.Assert(IsFiniteVec3(healthy.position))
+	t.Assert(IsFiniteVec3(healthy.linearVelocity))
+	t.Assert(IsFiniteVec3(healthy.angularVelocity))
+	js.Clear()
+	t.Equal(js.Count(), 0)
+}

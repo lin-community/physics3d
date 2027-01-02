@@ -1,0 +1,376 @@
+//! Analytic Continuous Collision Detection (CCD / TOI) solvers and oriented ray-OBB queries.
+
+import core.math
+import vecmath
+
+/// Result of a continuous collision detection (TOI) sweep or oriented ray-OBB intersection.
+pub struct CcdHit {
+	pub hit: Bool
+	pub toi: F64
+	pub point: vecmath.Vec3
+	pub normal: vecmath.Vec3
+	pub initialOverlap: Bool
+	pub bodyId: BodyId3d = BodyId3d.Invalid()
+}
+
+def CcdHit {
+	/// Returns a non-hit sentinel `CcdHit`.
+	@NoGC
+	pub fun Miss() -> CcdHit {
+		CcdHit{
+			hit: false
+			toi: 0.0
+			point: vecmath.Vec3.Zero()
+			normal: vecmath.Vec3.Zero()
+			initialOverlap: false
+			bodyId: BodyId3d.Invalid()
+		}
+	}
+}
+
+/// Exact analytic TOI for a sphere moving from `center` by `delta` (`t in [0, 1]`)
+/// against the plane `dot(planeNormal, x) = planeD`.
+/// Returns `hit = false` on invalid/non-finite inputs, negative radius, or zero-length normal.
+@NoGC
+pub fun SweepSpherePlane(
+	center: vecmath.Vec3,
+	radius: F64,
+	delta: vecmath.Vec3,
+	planeNormal: vecmath.Vec3,
+	planeD: F64,
+) -> CcdHit {
+	if !IsFiniteVec3(center) || !IsFiniteVec3(delta) || !IsFiniteVec3(planeNormal) ||
+			!IsFiniteF64(radius) || !IsFiniteF64(planeD) || radius < 0.0 {
+		return CcdHit.Miss()
+	}
+	let nLenSq = planeNormal.LenSq()
+	if !IsFiniteF64(nLenSq) || !(nLenSq > P3D_LEN_SQ_EPS) {
+		return CcdHit.Miss()
+	}
+	let invLen = 1.0 / math.Sqrt(nLenSq)
+	let n = planeNormal.Scale(invLen)
+	let d = planeD * invLen
+	let dist0 = n.Dot(center) - d
+	if !IsFiniteF64(dist0) {
+		return CcdHit.Miss()
+	}
+
+	if math.Abs(dist0) <= radius {
+		let outN = if dist0 >= 0.0 { n } else { -n }
+		let pt = center.Sub(n.Scale(dist0))
+		return CcdHit{
+			hit: true
+			toi: 0.0
+			point: pt
+			normal: outN
+			initialOverlap: true
+		}
+	}
+
+	let denom = n.Dot(delta)
+	if !IsFiniteF64(denom) {
+		return CcdHit.Miss()
+	}
+	if dist0 > radius {
+		if denom >= -P3D_EPS {
+			return CcdHit.Miss()
+		}
+		let t = (radius - dist0) / denom
+		if !IsFiniteF64(t) || t < 0.0 || t > 1.0 {
+			return CcdHit.Miss()
+		}
+		let hitCenter = center.Add(delta.Scale(t))
+		return CcdHit{
+			hit: true
+			toi: t
+			point: hitCenter.Sub(n.Scale(radius))
+			normal: n
+			initialOverlap: false
+		}
+	}
+
+	if denom <= P3D_EPS {
+		return CcdHit.Miss()
+	}
+	let t = (-radius - dist0) / denom
+	if !IsFiniteF64(t) || t < 0.0 || t > 1.0 {
+		return CcdHit.Miss()
+	}
+	let hitCenter = center.Add(delta.Scale(t))
+	CcdHit{
+		hit: true
+		toi: t
+		point: hitCenter.Add(n.Scale(radius))
+		normal: -n
+		initialOverlap: false
+	}
+}
+
+/// Exact analytic quadratic TOI for two moving spheres A and B over `t in [0, 1]`.
+/// `normal` points from sphere B toward sphere A at impact; `point` lies on sphere B's surface.
+@NoGC
+pub fun SweepSphereSphere(
+	cA: vecmath.Vec3,
+	rA: F64,
+	deltaA: vecmath.Vec3,
+	cB: vecmath.Vec3,
+	rB: F64,
+	deltaB: vecmath.Vec3,
+) -> CcdHit {
+	if !IsFiniteVec3(cA) || !IsFiniteVec3(deltaA) || !IsFiniteVec3(cB) ||
+			!IsFiniteVec3(deltaB) || !IsFiniteF64(rA) || !IsFiniteF64(rB) || rA < 0.0 || rB < 0.0 {
+		return CcdHit.Miss()
+	}
+	let s = cA.Sub(cB)
+	let v = deltaA.Sub(deltaB)
+	let r = rA + rB
+	let c = s.Dot(s) - r * r
+	if !IsFiniteF64(c) {
+		return CcdHit.Miss()
+	}
+	if c <= 0.0 {
+		let n = SafeNormalizeOr(s, SafeNormalizeOr(-v, vecmath.Vec3.UnitY()))
+		return CcdHit{
+			hit: true
+			toi: 0.0
+			point: cB.Add(n.Scale(rB))
+			normal: n
+			initialOverlap: true
+		}
+	}
+
+	let a = v.Dot(v)
+	if !IsFiniteF64(a) || !(a > P3D_LEN_SQ_EPS) {
+		return CcdHit.Miss()
+	}
+	let b = s.Dot(v)
+	if !IsFiniteF64(b) || b >= 0.0 {
+		return CcdHit.Miss()
+	}
+	let disc = b * b - a * c
+	if !IsFiniteF64(disc) || disc < 0.0 {
+		return CcdHit.Miss()
+	}
+	let t = (-b - math.Sqrt(disc)) / a
+	if !IsFiniteF64(t) || t < 0.0 || t > 1.0 {
+		return CcdHit.Miss()
+	}
+	let posA = cA.Add(deltaA.Scale(t))
+	let posB = cB.Add(deltaB.Scale(t))
+	let n = SafeNormalizeOr(posA.Sub(posB), SafeNormalizeOr(-v, vecmath.Vec3.UnitY()))
+	CcdHit{
+		hit: true
+		toi: t
+		point: posB.Add(n.Scale(rB))
+		normal: n
+		initialOverlap: false
+	}
+}
+
+/// Exact analytic TOI for a moving sphere (`t in [0, 1]`) against an axis-aligned box `[aabbMin, aabbMax]`.
+/// Uses fast-path Minkowski face detection with exact face-rectangle, 12-edge cylinder,
+/// and 8-corner sphere refinement for edge/corner regions (guaranteed exact TOI in `[0, 1]`).
+@NoGC
+pub fun SweepSphereAabb(
+	center: vecmath.Vec3,
+	radius: F64,
+	delta: vecmath.Vec3,
+	aabbMin: vecmath.Vec3,
+	aabbMax: vecmath.Vec3,
+) -> CcdHit {
+	if !IsFiniteVec3(center) || !IsFiniteVec3(delta) || !IsFiniteVec3(aabbMin) ||
+			!IsFiniteVec3(aabbMax) || !IsFiniteF64(radius) || radius < 0.0 {
+		return CcdHit.Miss()
+	}
+	if aabbMin.x > aabbMax.x || aabbMin.y > aabbMax.y || aabbMin.z > aabbMax.z {
+		return CcdHit.Miss()
+	}
+
+	// 1. Exact initial overlap check at t = 0
+	let clamped0 = vecmath.Vec3.New(
+		ClampF64(center.x, aabbMin.x, aabbMax.x),
+		ClampF64(center.y, aabbMin.y, aabbMax.y),
+		ClampF64(center.z, aabbMin.z, aabbMax.z),
+	)
+	let diff0 = center.Sub(clamped0)
+	let distSq0 = diff0.LenSq()
+	if distSq0 <= radius * radius {
+		let normal0 = if distSq0 > P3D_LEN_SQ_EPS {
+			SafeNormalizeOr(diff0, vecmath.Vec3.UnitY())
+		} else {
+			NearestAabbFaceNormal(center, aabbMin, aabbMax)
+		}
+		return CcdHit{
+			hit: true
+			toi: 0.0
+			point: clamped0
+			normal: normal0
+			initialOverlap: true
+		}
+	}
+
+	if !(delta.LenSq() > P3D_LEN_SQ_EPS) {
+		return CcdHit.Miss()
+	}
+
+	// 2. Fast-path slab test against Minkowski-expanded AABB [aabbMin - r, aabbMax + r]
+	let eCenter = aabbMin.Add(aabbMax).Scale(0.5)
+	let eHe = aabbMax.Sub(aabbMin).Scale(0.5).Add(vecmath.Vec3.Splat(radius))
+	let lo = center.Sub(eCenter)
+	var tMin: F64 = 0.0
+	var tMax: F64 = 1.0
+	var hitAxis: I64 = -1
+	var hitSign: F64 = 0.0
+	if !SlabAxisUpdate(lo.x, delta.x, eHe.x, 0, var tMin, var tMax, var hitAxis, var hitSign) ||
+			!SlabAxisUpdate(lo.y, delta.y, eHe.y, 1, var tMin, var tMax, var hitAxis, var hitSign) ||
+			!SlabAxisUpdate(lo.z, delta.z, eHe.z, 2, var tMin, var tMax, var hitAxis, var hitSign) {
+		return CcdHit.Miss()
+	}
+
+	let pBox = center.Add(delta.Scale(tMin))
+	if radius <= P3D_EPS {
+		let n = AxisNormalFromHit(hitAxis, hitSign, delta)
+		return CcdHit{
+			hit: true
+			toi: tMin
+			point: pBox
+			normal: n
+			initialOverlap: false
+		}
+	}
+
+	// Direct flat-face fast path when entry lies inside the face rectangle of hitAxis
+	if hitAxis == 0 && pBox.y >= aabbMin.y && pBox.y <= aabbMax.y && pBox.z >= aabbMin.z && pBox.z <= aabbMax.z {
+		let fx = if hitSign < 0.0 { aabbMin.x } else { aabbMax.x }
+		return CcdHit{
+			hit: true
+			toi: tMin
+			point: vecmath.Vec3.New(fx, pBox.y, pBox.z)
+			normal: vecmath.Vec3.New(hitSign, 0.0, 0.0)
+			initialOverlap: false
+		}
+	}
+	if hitAxis == 1 && pBox.x >= aabbMin.x && pBox.x <= aabbMax.x && pBox.z >= aabbMin.z && pBox.z <= aabbMax.z {
+		let fy = if hitSign < 0.0 { aabbMin.y } else { aabbMax.y }
+		return CcdHit{
+			hit: true
+			toi: tMin
+			point: vecmath.Vec3.New(pBox.x, fy, pBox.z)
+			normal: vecmath.Vec3.New(0.0, hitSign, 0.0)
+			initialOverlap: false
+		}
+	}
+	if hitAxis == 2 && pBox.x >= aabbMin.x && pBox.x <= aabbMax.x && pBox.y >= aabbMin.y && pBox.y <= aabbMax.y {
+		let fz = if hitSign < 0.0 { aabbMin.z } else { aabbMax.z }
+		return CcdHit{
+			hit: true
+			toi: tMin
+			point: vecmath.Vec3.New(pBox.x, pBox.y, fz)
+			normal: vecmath.Vec3.New(0.0, 0.0, hitSign)
+			initialOverlap: false
+		}
+	}
+
+	// 3. Exact edge/corner Voronoi refinement: test front-facing flat faces, 12 edge cylinders, 8 corner spheres
+	var bestT: F64 = 2.0
+	let rSq = radius * radius
+	if delta.x > P3D_EPS {
+		TestFaceRectX(center, delta, aabbMin.x - radius, aabbMin.y, aabbMax.y, aabbMin.z, aabbMax.z, var bestT)
+	} else if delta.x < -P3D_EPS {
+		TestFaceRectX(center, delta, aabbMax.x + radius, aabbMin.y, aabbMax.y, aabbMin.z, aabbMax.z, var bestT)
+	}
+	if delta.y > P3D_EPS {
+		TestFaceRectY(center, delta, aabbMin.y - radius, aabbMin.x, aabbMax.x, aabbMin.z, aabbMax.z, var bestT)
+	} else if delta.y < -P3D_EPS {
+		TestFaceRectY(center, delta, aabbMax.y + radius, aabbMin.x, aabbMax.x, aabbMin.z, aabbMax.z, var bestT)
+	}
+	if delta.z > P3D_EPS {
+		TestFaceRectZ(center, delta, aabbMin.z - radius, aabbMin.x, aabbMax.x, aabbMin.y, aabbMax.y, var bestT)
+	} else if delta.z < -P3D_EPS {
+		TestFaceRectZ(center, delta, aabbMax.z + radius, aabbMin.x, aabbMax.x, aabbMin.y, aabbMax.y, var bestT)
+	}
+
+	TestEdgeCylinders(center, delta, aabbMin, aabbMax, rSq, var bestT)
+	TestCornerSpheres(center, delta, aabbMin, aabbMax, rSq, var bestT)
+
+	if bestT > 1.0 {
+		return CcdHit.Miss()
+	}
+	let hitCenter = center.Add(delta.Scale(bestT))
+	let pt = vecmath.Vec3.New(
+		ClampF64(hitCenter.x, aabbMin.x, aabbMax.x),
+		ClampF64(hitCenter.y, aabbMin.y, aabbMax.y),
+		ClampF64(hitCenter.z, aabbMin.z, aabbMax.z),
+	)
+	let normal = SafeNormalizeOr(hitCenter.Sub(pt), SafeNormalizeOr(-delta, vecmath.Vec3.UnitY()))
+	CcdHit{
+		hit: true
+		toi: bestT
+		point: pt
+		normal: normal
+		initialOverlap: false
+	}
+}
+
+/// Exact ray intersection against an Oriented Bounding Box (OBB) for `P(t) = origin + dir * t`, `t in [0, maxT]`.
+/// Returns `hit = false` on non-finite inputs, negative extents/maxT, or zero-length direction.
+@NoGC
+pub fun RayObb(
+	origin: vecmath.Vec3,
+	dir: vecmath.Vec3,
+	maxT: F64,
+	obbCenter: vecmath.Vec3,
+	obbRotation: vecmath.Quat,
+	obbHalfExtents: vecmath.Vec3,
+) -> CcdHit {
+	if !IsFiniteVec3(origin) || !IsFiniteVec3(dir) || !IsFiniteF64(maxT) || maxT < 0.0 ||
+			!IsFiniteVec3(obbCenter) || !IsFiniteQuat(obbRotation) || !IsFiniteVec3(obbHalfExtents) {
+		return CcdHit.Miss()
+	}
+	if obbHalfExtents.x < 0.0 || obbHalfExtents.y < 0.0 || obbHalfExtents.z < 0.0 {
+		return CcdHit.Miss()
+	}
+	let dLenSq = dir.LenSq()
+	if !IsFiniteF64(dLenSq) || !(dLenSq > P3D_LEN_SQ_EPS) {
+		return CcdHit.Miss()
+	}
+
+	let q = SafeQuatNormalize(obbRotation)
+	let qInv = q.Conjugate()
+	let lo = QuatRotateUnit(qInv, origin.Sub(obbCenter))
+	let ld = QuatRotateUnit(qInv, dir)
+
+	if math.Abs(lo.x) <= obbHalfExtents.x && math.Abs(lo.y) <= obbHalfExtents.y &&
+			math.Abs(lo.z) <= obbHalfExtents.z {
+		return CcdHit{
+			hit: true
+			toi: 0.0
+			point: origin
+			normal: SafeNormalizeOr(-dir, vecmath.Vec3.UnitY())
+			initialOverlap: true
+		}
+	}
+
+	var tMin: F64 = 0.0
+	var tMax = maxT
+	var hitAxis: I64 = -1
+	var hitSign: F64 = 0.0
+	if !SlabAxisUpdate(lo.x, ld.x, obbHalfExtents.x, 0, var tMin, var tMax, var hitAxis, var hitSign) ||
+			!SlabAxisUpdate(lo.y, ld.y, obbHalfExtents.y, 1, var tMin, var tMax, var hitAxis, var hitSign) ||
+			!SlabAxisUpdate(lo.z, ld.z, obbHalfExtents.z, 2, var tMin, var tMax, var hitAxis, var hitSign) {
+		return CcdHit.Miss()
+	}
+	if !IsFiniteF64(tMin) || tMin < 0.0 || tMin > maxT {
+		return CcdHit.Miss()
+	}
+	let localN = AxisNormalFromHit(hitAxis, hitSign, ld)
+	let worldPt = origin.Add(dir.Scale(tMin))
+	let worldN = SafeNormalizeOr(QuatRotateUnit(q, localN), SafeNormalizeOr(-dir, vecmath.Vec3.UnitY()))
+	CcdHit{
+		hit: true
+		toi: tMin
+		point: worldPt
+		normal: worldN
+		initialOverlap: false
+	}
+}

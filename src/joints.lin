@@ -1,0 +1,503 @@
+//! Articulated rigid-body constraints (`DistanceJoint`, `BallSocketJoint`, `HingeJoint`)
+//! and deterministic Projected Gauss-Seidel (PGS) joint solver entry point.
+
+import vecmath
+
+/// Distance constraint maintaining anchor separation in `[minDistance, maxDistance]`
+/// (equal values represent a rigid fixed-length rod/pendulum).
+pub struct DistanceJoint {
+	pub bodyA: BodyId3d
+	pub bodyB: BodyId3d
+	pub localAnchorA: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub localAnchorB: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub minDistance: F64 = 0.0
+	pub maxDistance: F64 = 1.0
+	pub compliance: F64 = 0.0
+	pub damping: F64 = 0.0
+	pub baumgarteBeta: F64 = 0.2
+	pub impulse: F64 = 0.0
+}
+
+def DistanceJoint {
+	/// Constructs a rigid fixed-length distance joint between two local anchors.
+	pub fun Fixed(
+		bodyA: BodyId3d,
+		bodyB: BodyId3d,
+		localAnchorA: vecmath.Vec3,
+		localAnchorB: vecmath.Vec3,
+		distance: F64,
+	) -> DistanceJoint {
+		let d = if IsFiniteF64(distance) && distance >= 0.0 {
+			distance
+		} else {
+			0.0
+		}
+		DistanceJoint{
+			bodyA: bodyA
+			bodyB: bodyB
+			localAnchorA: localAnchorA
+			localAnchorB: localAnchorB
+			minDistance: d
+			maxDistance: d
+		}
+	}
+
+	/// Constructs a bounded distance joint keeping anchor separation within `[minDistance, maxDistance]`.
+	pub fun Range(
+		bodyA: BodyId3d,
+		bodyB: BodyId3d,
+		localAnchorA: vecmath.Vec3,
+		localAnchorB: vecmath.Vec3,
+		minDistance: F64,
+		maxDistance: F64,
+	) -> DistanceJoint {
+		let lo = if IsFiniteF64(minDistance) && minDistance >= 0.0 {
+			minDistance
+		} else {
+			0.0
+		}
+		let hi = if IsFiniteF64(maxDistance) && maxDistance >= lo {
+			maxDistance
+		} else {
+			lo
+		}
+		DistanceJoint{
+			bodyA: bodyA
+			bodyB: bodyB
+			localAnchorA: localAnchorA
+			localAnchorB: localAnchorB
+			minDistance: lo
+			maxDistance: hi
+		}
+	}
+}
+
+/// 3-DOF spherical point-to-point joint keeping two local anchors coincident in world space.
+pub struct BallSocketJoint {
+	pub bodyA: BodyId3d
+	pub bodyB: BodyId3d
+	pub localAnchorA: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub localAnchorB: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub baumgarteBeta: F64 = 0.2
+	pub compliance: F64 = 0.0
+	pub impulse: vecmath.Vec3 = vecmath.Vec3.Zero()
+}
+
+def BallSocketJoint {
+	/// Constructs a `BallSocketJoint` connecting `localAnchorA` on `bodyA` to `localAnchorB` on `bodyB`.
+	pub fun New(
+		bodyA: BodyId3d,
+		bodyB: BodyId3d,
+		localAnchorA: vecmath.Vec3,
+		localAnchorB: vecmath.Vec3,
+	) -> BallSocketJoint {
+		BallSocketJoint{
+			bodyA: bodyA
+			bodyB: bodyB
+			localAnchorA: localAnchorA
+			localAnchorB: localAnchorB
+		}
+	}
+}
+
+/// 5-DOF revolute (hinge) joint: 3-DOF anchor coincidence + 2-DOF axis alignment,
+/// with optional angular limits `[minAngle, maxAngle]` and motorized angular drive.
+pub struct HingeJoint {
+	pub bodyA: BodyId3d
+	pub bodyB: BodyId3d
+	pub localAnchorA: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub localAnchorB: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub localAxisA: vecmath.Vec3 = vecmath.Vec3.UnitY()
+	pub localAxisB: vecmath.Vec3 = vecmath.Vec3.UnitY()
+	pub localRefA: vecmath.Vec3 = vecmath.Vec3.UnitX()
+	pub localRefB: vecmath.Vec3 = vecmath.Vec3.UnitX()
+	pub enableLimits: Bool = false
+	pub minAngle: F64 = -vecmath.PI
+	pub maxAngle: F64 = vecmath.PI
+	pub enableMotor: Bool = false
+	pub motorSpeed: F64 = 0.0
+	pub maxMotorTorque: F64 = 0.0
+	pub baumgarteBeta: F64 = 0.2
+	pub compliance: F64 = 0.0
+	pub linearImpulse: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub angularImpulse1: F64 = 0.0
+	pub angularImpulse2: F64 = 0.0
+	pub limitImpulse: F64 = 0.0
+	pub motorImpulse: F64 = 0.0
+}
+
+def HingeJoint {
+	/// Constructs a `HingeJoint` with automatically computed perpendicular angle reference axes.
+	pub fun New(
+		bodyA: BodyId3d,
+		bodyB: BodyId3d,
+		localAnchorA: vecmath.Vec3,
+		localAnchorB: vecmath.Vec3,
+		localAxisA: vecmath.Vec3,
+		localAxisB: vecmath.Vec3,
+	) -> HingeJoint {
+		let axA = SafeNormalizeOr(localAxisA, vecmath.Vec3.UnitY())
+		let axB = SafeNormalizeOr(localAxisB, vecmath.Vec3.UnitY())
+		let basisA = BuildTangentBasis(axA)
+		let basisB = BuildTangentBasis(axB)
+		HingeJoint{
+			bodyA: bodyA
+			bodyB: bodyB
+			localAnchorA: localAnchorA
+			localAnchorB: localAnchorB
+			localAxisA: axA
+			localAxisB: axB
+			localRefA: basisA.0
+			localRefB: basisB.0
+		}
+	}
+}
+
+/// Configuration for the deterministic Projected Gauss-Seidel (PGS) joint solver.
+pub struct JointSolverConfig {
+	pub iterations: I64 = 12
+	pub warmStart: Bool = true
+	pub warmStartScale: F64 = 0.85
+	pub maxBiasSpeed: F64 = 10.0
+	pub maxImpulse: F64 = 1e6
+}
+
+def JointSolverConfig {
+	/// Returns default deterministic PGS solver settings.
+	pub fun Default() -> JointSolverConfig {
+		JointSolverConfig{}
+	}
+}
+
+/// Container holding articulated constraints to be solved over a `World3d`.
+pub struct JointSet {
+	pub distanceJoints: List[DistanceJoint]
+	pub ballSocketJoints: List[BallSocketJoint]
+	pub hingeJoints: List[HingeJoint]
+	prepDist: List[PreparedDistance]
+	prepBall: List[PreparedBallSocket]
+	prepHinge: List[PreparedHinge]
+}
+
+def JointSet {
+	/// Creates an empty `JointSet`.
+	pub fun New() -> JointSet {
+		JointSet{
+			distanceJoints: []
+			ballSocketJoints: []
+			hingeJoints: []
+			prepDist: []
+			prepBall: []
+			prepHinge: []
+		}
+	}
+
+	/// Appends a `DistanceJoint` and returns its index.
+	pub fun AddDistance(var self, joint: DistanceJoint) -> I64 {
+		let idx = self.distanceJoints.Len()
+		self.distanceJoints.Push(joint)
+		idx
+	}
+
+	/// Appends a `BallSocketJoint` and returns its index.
+	pub fun AddBallSocket(var self, joint: BallSocketJoint) -> I64 {
+		let idx = self.ballSocketJoints.Len()
+		self.ballSocketJoints.Push(joint)
+		idx
+	}
+
+	/// Appends a `HingeJoint` and returns its index.
+	pub fun AddHinge(var self, joint: HingeJoint) -> I64 {
+		let idx = self.hingeJoints.Len()
+		self.hingeJoints.Push(joint)
+		idx
+	}
+
+	/// Removes all joints from the set.
+	pub fun Clear(var self) {
+		self.distanceJoints.Clear()
+		self.ballSocketJoints.Clear()
+		self.hingeJoints.Clear()
+	}
+
+	/// Returns total number of registered joints across all constraint types.
+	pub fun Count(self) -> I64 {
+		self.distanceJoints.Len() + self.ballSocketJoints.Len() + self.hingeJoints.Len()
+	}
+}
+
+/// Solves all constraints in `joints` over `world.bodies` using deterministic Projected Gauss-Seidel (PGS).
+/// Fails closed on invalid `dtSec`, out-of-range/stale body IDs, static-static pairs, or non-finite state.
+pub fun SolveJoints(var world: World3d, var joints: JointSet, dtSec: F64, cfg: JointSolverConfig) {
+	SolveJointsBodies(var world.bodies, var joints, dtSec, cfg)
+}
+
+fun SolveJointsBodies(var bodies: List[Body3d], var joints: JointSet, dtSec: F64, cfg: JointSolverConfig) {
+	if !IsFiniteF64(dtSec) || !(dtSec > 0.0) || cfg.iterations <= 0 {
+		return
+	}
+	let warmScale = if cfg.warmStart && IsFiniteF64(cfg.warmStartScale) {
+		ClampF64(cfg.warmStartScale, 0.0, 1.0)
+	} else {
+		0.0
+	}
+	let maxBias = if IsFiniteF64(cfg.maxBiasSpeed) && cfg.maxBiasSpeed >= 0.0 {
+		cfg.maxBiasSpeed
+	} else {
+		10.0
+	}
+	let maxImp = if IsFiniteF64(cfg.maxImpulse) && cfg.maxImpulse > 0.0 {
+		cfg.maxImpulse
+	} else {
+		1e6
+	}
+
+	joints.prepDist.Clear()
+	joints.prepBall.Clear()
+	joints.prepHinge.Clear()
+
+	// 1. Prepare joints & apply warm-start impulses
+	var i: I64 = 0
+	for i < joints.distanceJoints.Len() {
+		var j = joints.distanceJoints[i]
+		let p = PrepareDistanceJoint(var bodies, var j, dtSec, warmScale, maxBias, maxImp)
+		joints.distanceJoints[i] = j
+		joints.prepDist.Push(p)
+		i += 1
+	}
+
+	i = 0
+	for i < joints.ballSocketJoints.Len() {
+		var j = joints.ballSocketJoints[i]
+		let p = PrepareBallSocketJoint(var bodies, var j, dtSec, warmScale, maxBias, maxImp)
+		joints.ballSocketJoints[i] = j
+		joints.prepBall.Push(p)
+		i += 1
+	}
+
+	i = 0
+	for i < joints.hingeJoints.Len() {
+		var j = joints.hingeJoints[i]
+		let p = PrepareHingeJoint(var bodies, var j, dtSec, warmScale, maxBias, maxImp)
+		joints.hingeJoints[i] = j
+		joints.prepHinge.Push(p)
+		i += 1
+	}
+
+	// 2. Deterministic PGS iteration loop
+	var iter: I64 = 0
+	for iter < cfg.iterations {
+		var di: I64 = 0
+		for di < joints.prepDist.Len() {
+			let p = joints.prepDist[di]
+			if p.active {
+				var j = joints.distanceJoints[di]
+				IterateDistanceJoint(var bodies, p, var j, maxImp)
+				joints.distanceJoints[di] = j
+			}
+			di += 1
+		}
+
+		var bi: I64 = 0
+		for bi < joints.prepBall.Len() {
+			let p = joints.prepBall[bi]
+			if p.active {
+				var j = joints.ballSocketJoints[bi]
+				IterateBallSocketJoint(var bodies, p, var j, maxImp)
+				joints.ballSocketJoints[bi] = j
+			}
+			bi += 1
+		}
+
+		var hi: I64 = 0
+		for hi < joints.prepHinge.Len() {
+			let p = joints.prepHinge[hi]
+			if p.active {
+				var j = joints.hingeJoints[hi]
+				IterateHingeJoint(var bodies, p, var j, maxImp)
+				joints.hingeJoints[hi] = j
+			}
+			hi += 1
+		}
+		iter += 1
+	}
+}
+
+def World3d {
+	/// Advances the world by `dtSec` while solving articulated constraints in `joints`
+	/// with deterministic PGS before position integration (eliminating single-frame constraint lag).
+	pub fun StepWithJoints(
+		var self,
+		var joints: JointSet,
+		dtSec: F64,
+		cfg: JointSolverConfig,
+	) -> Unit ! Physics3dError {
+		if !IsFiniteF64(dtSec) || !(dtSec > 0.0) {
+			return .Err(Physics3dError.New(.InvalidArgument, "dtSec must be finite and > 0"))
+		}
+		let limits = self.options.limits
+		let n = self.bodies.Len()
+
+		// 1. Force/torque integration and damping
+		var i: I64 = 0
+		for i < n {
+			var b = self.bodies[i]
+			if !b.alive || !IsDynamicBody(b) || b.sleeping {
+				i += 1
+				continue
+			}
+			let linAcc = self.options.gravity.Add(b.force.Scale(b.invMass))
+			var v = b.linearVelocity.Add(linAcc.Scale(dtSec))
+			var w = b.angularVelocity.Add(b.worldInvInertia.MulVec3(b.torque).Scale(dtSec))
+			v = v.Scale(ClampF64(1.0 - b.linearDamping * dtSec, 0.0, 1.0))
+			w = w.Scale(ClampF64(1.0 - b.angularDamping * dtSec, 0.0, 1.0))
+			if !IsFiniteVec3(v) || !IsFiniteVec3(w) {
+				return .Err(Physics3dError.New(.NumericalInstability, "non-finite velocity after integration"))
+			}
+			b.linearVelocity = v
+			b.angularVelocity = w
+			self.bodies[i] = b
+			i += 1
+		}
+
+		// 2. Dynamic BVH update + broadphase + narrowphase contacts
+		i = 0
+		for i < n {
+			let b = self.bodies[i]
+			if !b.alive || b.sleeping {
+				i += 1
+				continue
+			}
+			let isStatic = match b.bodyType {
+				.Static => true
+				_ => false
+			}
+			if !isStatic {
+				let tight = b.collider.ComputeWorldAabb(b.position, b.rotation)
+				_ = self.bvh.Update(
+					b.bvhNode,
+					tight,
+					b.linearVelocity.Scale(dtSec),
+					self.options.fatAabbMargin,
+					self.options.aabbPredictScale,
+				)
+			}
+			i += 1
+		}
+		try self.bvh.CollectPairs(self.bodies, var self.pairsScratch, var self.bvhStackScratch, limits.maxPairs)
+
+		self.prevManifolds.Clear()
+		self.prevManifoldMap.Clear()
+		if self.options.enableWarmStarting {
+			var pm: I64 = 0
+			for pm < self.manifolds.Len() {
+				let old = self.manifolds[pm]
+				self.prevManifolds.Push(old)
+				self.prevManifoldMap.Set(PackPairKey(old.bodyA.index, old.bodyB.index), pm as I32)
+				pm += 1
+			}
+		}
+		self.manifolds.Clear()
+		var pi: I64 = 0
+		for pi < self.pairsScratch.Len() {
+			let key = self.pairsScratch[pi]
+			let ia = UnpackPairA(key)
+			let ib = UnpackPairB(key)
+			if AreBodiesJointLinked(joints, ia, ib) {
+				pi += 1
+				continue
+			}
+			let bA = self.bodies[ia as I64]
+			let bB = self.bodies[ib as I64]
+			let np = CollideBodies(bA, bB, limits)
+			if np.hit {
+				if self.manifolds.Len() >= limits.maxManifolds {
+					return .Err(Physics3dError.New(.LimitExceeded, "manifold count exceeds maxManifolds"))
+				}
+				let idA = BodyId3d{ index: ia; generation: bA.generation }
+				let idB = BodyId3d{ index: ib; generation: bB.generation }
+				var m = BuildContactManifold(idA, bA, idB, bB, np, self.options.penetrationSlop)
+				if self.options.enableWarmStarting {
+					match self.prevManifoldMap.Get(key) {
+						.Some(prevIdx) => MatchWarmStart(var m, self.prevManifolds[prevIdx as I64])
+						.None => {}
+					}
+				}
+				self.manifolds.Push(m)
+			}
+			pi += 1
+		}
+
+		// 3. Islands + contact velocity solver + PGS joint solver
+		PropagateIslandWake(var self.bodies, self.manifolds, var self.ufParent, var self.ufRank, var self.islandFlags)
+		self.solver.PackBodies(self.bodies)
+		self.solver.PackContacts(self.bodies, self.manifolds, self.options.enableWarmStarting)
+		self.solver.SolveVelocitySoa(self.options.velocityIterations, self.options.enableWarmStarting)
+		self.solver.UnpackVelocitiesAndImpulses(var self.bodies, var self.manifolds)
+		SolveJointsBodies(var self.bodies, var joints, dtSec, cfg)
+
+		// 4. Integrate positions/orientations and apply contact position correction
+		i = 0
+		for i < n {
+			var b = self.bodies[i]
+			if !b.alive {
+				i += 1
+				continue
+			}
+			let isStatic = match b.bodyType {
+				.Static => true
+				_ => false
+			}
+			if !isStatic && !b.sleeping {
+				let p = b.position.Add(b.linearVelocity.Scale(dtSec))
+				let omega = vecmath.Quat.New(b.angularVelocity.x, b.angularVelocity.y, b.angularVelocity.z, 0.0)
+				let dq = omega.Mul(b.rotation)
+				let q = SafeQuatNormalize(vecmath.Quat.New(
+					b.rotation.x + 0.5 * dtSec * dq.x,
+					b.rotation.y + 0.5 * dtSec * dq.y,
+					b.rotation.z + 0.5 * dtSec * dq.z,
+					b.rotation.w + 0.5 * dtSec * dq.w,
+				))
+				if !IsFiniteVec3(p) || !IsFiniteQuat(q) {
+					return .Err(Physics3dError.New(.NumericalInstability, "non-finite pose after integration"))
+				}
+				b.position = p
+				b.rotation = q
+				if IsDynamicBody(b) {
+					b.worldInvInertia = ComputeWorldInvInertia(b.localInvInertia, q)
+				}
+				self.bodies[i] = b
+			}
+			i += 1
+		}
+		self.solver.SolvePositionSoa(
+			self.options.positionIterations,
+			self.options.baumgarteBeta,
+			self.options.penetrationSlop,
+			self.options.maxCorrectionSpeed * dtSec,
+		)
+		self.solver.ApplyPositionCorrections(var self.bodies)
+
+		// 5. Sleep timers + clear forces
+		UpdateIslandsSleep(
+			var self.bodies,
+			self.ufParent,
+			self.options,
+			dtSec,
+			var self.islandFlags,
+			var self.islandTimers,
+		)
+		i = 0
+		for i < n {
+			var b = self.bodies[i]
+			if b.alive && IsDynamicBody(b) {
+				b.force = vecmath.Vec3.Zero()
+				b.torque = vecmath.Vec3.Zero()
+				self.bodies[i] = b
+			}
+			i += 1
+		}
+		self.stepCount = self.stepCount + 1u64
+		.Ok(.())
+	}
+}
