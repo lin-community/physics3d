@@ -1,0 +1,192 @@
+//! Heap-backed fallback EPA polytope solver for oversized custom `Physics3dLimits`.
+
+import core.math
+import vecmath
+
+fun EpaAddUniqueEdgeList(var edges: List[EpaEdge], a: I32, b: I32) {
+	var i: I64 = 0
+	for i < edges.Len() {
+		let e = edges[i]
+		if e.a == b && e.b == a {
+			let last = edges.Len() - 1
+			edges[i] = edges[last]
+			_ = edges.Pop()
+			return
+		}
+		i += 1
+	}
+	edges.Push(EpaEdge{ a: a; b: b })
+}
+
+fun InitEpaOctahedronHeap(
+	colA: Collider3d,
+	posA: vecmath.Vec3,
+	rotA: vecmath.Mat3,
+	colB: Collider3d,
+	posB: vecmath.Vec3,
+	rotB: vecmath.Mat3,
+	verts: List[SupportVertex],
+	faces: List[EpaFace],
+) -> struct(NarrowphaseResult, Bool) {
+	let axis = SafeNormalizeOr(posB.Sub(posA), vecmath.Vec3.UnitX())
+	let basis = BuildTangentBasis(axis)
+	let u = basis.0
+	let v = basis.1
+	let p0 = SupportMinkowski(colA, posA, rotA, colB, posB, rotB, axis)
+	let p1 = SupportMinkowski(colA, posA, rotA, colB, posB, rotB, -axis)
+	let p2 = SupportMinkowski(colA, posA, rotA, colB, posB, rotB, u)
+	let p3 = SupportMinkowski(colA, posA, rotA, colB, posB, rotB, -u)
+	let p4 = SupportMinkowski(colA, posA, rotA, colB, posB, rotB, v)
+	let p5 = SupportMinkowski(colA, posA, rotA, colB, posB, rotB, -v)
+	verts.Push(p0)
+	verts.Push(p1)
+	verts.Push(p2)
+	verts.Push(p3)
+	verts.Push(p4)
+	verts.Push(p5)
+	let center = p0.point
+		.Add(p1.point)
+		.Add(p2.point)
+		.Add(p3.point)
+		.Add(p4.point)
+		.Add(p5.point)
+		.Scale(1.0 / 6.0)
+	faces.Push(MakeEpaFaceOutwardPts(p0.point, p2.point, p4.point, 0, 2, 4, center))
+	faces.Push(MakeEpaFaceOutwardPts(p0.point, p4.point, p3.point, 0, 4, 3, center))
+	faces.Push(MakeEpaFaceOutwardPts(p0.point, p3.point, p5.point, 0, 3, 5, center))
+	faces.Push(MakeEpaFaceOutwardPts(p0.point, p5.point, p2.point, 0, 5, 2, center))
+	faces.Push(MakeEpaFaceOutwardPts(p1.point, p4.point, p2.point, 1, 4, 2, center))
+	faces.Push(MakeEpaFaceOutwardPts(p1.point, p3.point, p4.point, 1, 3, 4, center))
+	faces.Push(MakeEpaFaceOutwardPts(p1.point, p5.point, p3.point, 1, 5, 3, center))
+	faces.Push(MakeEpaFaceOutwardPts(p1.point, p2.point, p5.point, 1, 2, 5, center))
+	var oi: I64 = 0
+	for oi < faces.Len() {
+		if faces[oi].dist < -1e-9 {
+			return .(NarrowphaseResult{
+				hit: true
+				normal: axis
+				penetration: math.Max(0.0, p0.point.Dot(axis))
+				pointA: p0.ptA
+				pointB: p0.ptB
+				satAxis: -1
+				usedAnalytic: false
+			}, true)
+		}
+		oi += 1
+	}
+	.(MissNarrowphase(), false)
+}
+
+/// Heap-backed fallback EPA solver when custom `Physics3dLimits` exceed stack polytope capacities.
+fun SolveEpaHeap(
+	colA: Collider3d,
+	posA: vecmath.Vec3,
+	rotA: vecmath.Mat3,
+	colB: Collider3d,
+	posB: vecmath.Vec3,
+	rotB: vecmath.Mat3,
+	s0: SupportVertex,
+	s1: SupportVertex,
+	s2: SupportVertex,
+	s3: SupportVertex,
+	count: I32,
+	limits: Physics3dLimits,
+) -> NarrowphaseResult {
+	let verts: List[SupportVertex] = List[SupportVertex].WithCapacity(32)
+	let faces: List[EpaFace] = List[EpaFace].WithCapacity(64)
+	var useOctahedron = count < 4
+	if !useOctahedron {
+		let v0 = s0.point
+		let v1 = s1.point
+		let v2 = s2.point
+		let v3 = s3.point
+		let tetCentroid = v0.Add(v1).Add(v2).Add(v3).Scale(0.25)
+		verts.Push(s0)
+		verts.Push(s1)
+		verts.Push(s2)
+		verts.Push(s3)
+		let f0 = MakeEpaFaceOutwardPts(v0, v1, v2, 0, 1, 2, tetCentroid)
+		let f1 = MakeEpaFaceOutwardPts(v0, v3, v1, 0, 3, 1, tetCentroid)
+		let f2 = MakeEpaFaceOutwardPts(v0, v2, v3, 0, 2, 3, tetCentroid)
+		let f3 = MakeEpaFaceOutwardPts(v1, v3, v2, 1, 3, 2, tetCentroid)
+		if f0.dist <= 1e-6 || f1.dist <= 1e-6 || f2.dist <= 1e-6 || f3.dist <= 1e-6 {
+			verts.Clear()
+			useOctahedron = true
+		} else {
+			faces.Push(f0)
+			faces.Push(f1)
+			faces.Push(f2)
+			faces.Push(f3)
+		}
+	}
+
+	if useOctahedron {
+		let early = InitEpaOctahedronHeap(colA, posA, rotA, colB, posB, rotB, verts, faces)
+		if early.1 {
+			return early.0
+		}
+	}
+
+	var edges: List[EpaEdge] = List[EpaEdge].WithCapacity(32)
+	var bestFace = faces[0]
+	var epaIter: I64 = 0
+	for epaIter < limits.maxEpaIterations {
+		var minIdx: I64 = 0
+		var minDist = faces[0].dist
+		var fi: I64 = 1
+		for fi < faces.Len() {
+			if faces[fi].dist < minDist {
+				minDist = faces[fi].dist
+				minIdx = fi
+			}
+			fi += 1
+		}
+		bestFace = faces[minIdx]
+		let sup = SupportMinkowski(colA, posA, rotA, colB, posB, rotB, bestFace.normal)
+		let sDist = sup.point.Dot(bestFace.normal)
+		if sDist - minDist < 1e-6 || faces.Len() >= limits.maxEpaFaces {
+			break
+		}
+		let newIdx = verts.Len() as I32
+		verts.Push(sup)
+		edges.Clear()
+		var k: I64 = 0
+		for k < faces.Len() {
+			let f = faces[k]
+			if f.normal.Dot(sup.point) - f.dist > 1e-9 {
+				EpaAddUniqueEdgeList(var edges, f.a, f.b)
+				EpaAddUniqueEdgeList(var edges, f.b, f.c)
+				EpaAddUniqueEdgeList(var edges, f.c, f.a)
+				let last = faces.Len() - 1
+				faces[k] = faces[last]
+				_ = faces.Pop()
+			} else {
+				k += 1
+			}
+		}
+		if edges.Len() == 0 {
+			break
+		}
+		let pc = sup.point
+		var ei: I64 = 0
+		for ei < edges.Len() && faces.Len() < limits.maxEpaFaces {
+			let e = edges[ei]
+			let pa = verts[e.a as I64].point
+			let pb = verts[e.b as I64].point
+			let rawN = pb.Sub(pa).Cross(pc.Sub(pa))
+			if rawN.LenSq() > 1e-24 {
+				let nf = MakeEpaFacePts(pa, pb, pc, e.a, e.b, newIdx)
+				if nf.dist >= -1e-9 {
+					faces.Push(nf)
+				}
+			}
+			ei += 1
+		}
+		if faces.Len() == 0 {
+			break
+		}
+		epaIter += 1
+	}
+
+	BuildEpaResult(verts[bestFace.a as I64], verts[bestFace.b as I64], verts[bestFace.c as I64], bestFace)
+}

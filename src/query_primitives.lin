@@ -1,0 +1,450 @@
+//! Single-collider raycast, AABB slab intersection, and conservative-advancement sweep primitives.
+
+import core.math
+import vecmath
+
+@Inline
+@NoGC
+fun OriginRaycastHit(bodyId: BodyId3d, origin: vecmath.Vec3, unitDir: vecmath.Vec3) -> RaycastHit3d {
+	RaycastHit3d{
+		hit: true
+		bodyId: bodyId
+		distance: 0.0
+		point: origin
+		normal: -unitDir
+	}
+}
+
+/// Fast slab intersection test between a ray segment `[0, maxDist]` and an `Aabb3`.
+/// Returns entry distance (`>= 0.0`) on hit, or `-1.0` on miss.
+@NoGC
+@Inline
+fun RayAabbHitDist(
+	ox: F64,
+	oy: F64,
+	oz: F64,
+	ix: F64,
+	iy: F64,
+	iz: F64,
+	hasX: Bool,
+	hasY: Bool,
+	hasZ: Bool,
+	box3: vecmath.Aabb3,
+	maxDist: F64,
+) -> F64 {
+	var tMin: F64 = 0.0
+	var tMax = maxDist
+
+	if !hasX {
+		if ox < box3.min.x || ox > box3.max.x {
+			return -1.0
+		}
+	} else {
+		let a = (box3.min.x - ox) * ix
+		let b = (box3.max.x - ox) * ix
+		let lo = if a < b { a } else { b }
+		let hi = if a < b { b } else { a }
+		if lo > tMin {
+			tMin = lo
+		}
+		if hi < tMax {
+			tMax = hi
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+
+	if !hasY {
+		if oy < box3.min.y || oy > box3.max.y {
+			return -1.0
+		}
+	} else {
+		let a = (box3.min.y - oy) * iy
+		let b = (box3.max.y - oy) * iy
+		let lo = if a < b { a } else { b }
+		let hi = if a < b { b } else { a }
+		if lo > tMin {
+			tMin = lo
+		}
+		if hi < tMax {
+			tMax = hi
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+
+	if !hasZ {
+		if oz < box3.min.z || oz > box3.max.z {
+			return -1.0
+		}
+	} else {
+		let a = (box3.min.z - oz) * iz
+		let b = (box3.max.z - oz) * iz
+		let lo = if a < b { a } else { b }
+		let hi = if a < b { b } else { a }
+		if lo > tMin {
+			tMin = lo
+		}
+		if hi < tMax {
+			tMax = hi
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+
+	if tMax >= 0.0 { tMin } else { -1.0 }
+}
+
+/// Fast slab intersection test between a ray segment `[0, maxDist]` and an `Aabb3`.
+@NoGC
+fun RayIntersectsAabbFast(
+	origin: vecmath.Vec3,
+	invDir: vecmath.Vec3,
+	dir: vecmath.Vec3,
+	box3: vecmath.Aabb3,
+	maxDist: F64,
+) -> Bool {
+	RayAabbHitDist(
+		origin.x,
+		origin.y,
+		origin.z,
+		invDir.x,
+		invDir.y,
+		invDir.z,
+		math.Abs(dir.x) > 1e-15,
+		math.Abs(dir.y) > 1e-15,
+		math.Abs(dir.z) > 1e-15,
+		box3,
+		maxDist,
+	) >= 0.0
+}
+
+@NoGC
+fun RaycastSphereExpanded(
+	bodyId: BodyId3d,
+	pos: vecmath.Vec3,
+	radius: F64,
+	origin: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	maxDist: F64,
+	sweepRadius: F64,
+) -> RaycastHit3d {
+	let r = radius + sweepRadius
+	let oc = origin.Sub(pos)
+	let c = oc.Dot(oc) - r * r
+	if c <= 0.0 {
+		return OriginRaycastHit(bodyId, origin, unitDir)
+	}
+	let b = oc.Dot(unitDir)
+	if b > 0.0 {
+		return MissRaycastHit()
+	}
+	let disc = b * b - c
+	if disc < 0.0 {
+		return MissRaycastHit()
+	}
+	let t = -b - math.Sqrt(disc)
+	if t < 0.0 || t > maxDist {
+		return MissRaycastHit()
+	}
+	let worldPt = origin.Add(unitDir.Scale(t))
+	let worldNormal = if r > 1e-15 {
+		worldPt.Sub(pos).Scale(1.0 / r)
+	} else {
+		-unitDir
+	}
+	RaycastHit3d{
+		hit: true
+		bodyId: bodyId
+		distance: t
+		point: worldPt
+		normal: worldNormal
+	}
+}
+
+@Inline
+@NoGC
+fun SlabAxisUpdate(
+	loVal: F64,
+	ldVal: F64,
+	heVal: F64,
+	axisIdx: I64,
+	var tMin: F64,
+	var tMax: F64,
+	var hitAxis: I64,
+	var hitSign: F64,
+) -> Bool {
+	if math.Abs(ldVal) <= 1e-15 {
+		return loVal >= -heVal && loVal <= heVal
+	}
+	let inv = 1.0 / ldVal
+	let t1 = ((if inv >= 0.0 { -heVal } else { heVal }) - loVal) * inv
+	let t2 = ((if inv >= 0.0 { heVal } else { -heVal }) - loVal) * inv
+	if t1 > tMin {
+		tMin = t1
+		hitAxis = axisIdx
+		hitSign = if inv >= 0.0 { -1.0 } else { 1.0 }
+	}
+	if t2 < tMax {
+		tMax = t2
+	}
+	tMin <= tMax
+}
+
+@NoGC
+fun RaycastBoxExpanded(
+	bodyId: BodyId3d,
+	body: Body3d,
+	he: vecmath.Vec3,
+	origin: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	maxDist: F64,
+	sweepRadius: F64,
+) -> RaycastHit3d {
+	let isIdRot = body.rotation.x == 0.0 && body.rotation.y == 0.0 && body.rotation.z == 0.0
+	let q = if isIdRot {
+		vecmath.Quat.Identity()
+	} else {
+		SafeQuatNormalize(body.rotation)
+	}
+	let relOrigin = origin.Sub(body.position)
+	let lo = if isIdRot {
+		relOrigin
+	} else {
+		QuatRotateUnit(q.Conjugate(), relOrigin)
+	}
+	let ld = if isIdRot {
+		unitDir
+	} else {
+		QuatRotateUnit(q.Conjugate(), unitDir)
+	}
+
+	if sweepRadius <= 0.0 {
+		if math.Abs(lo.x) <= he.x && math.Abs(lo.y) <= he.y && math.Abs(lo.z) <= he.z {
+			return OriginRaycastHit(bodyId, origin, unitDir)
+		}
+		var tMin: F64 = 0.0
+		var tMax = maxDist
+		var hitAxis: I64 = -1
+		var hitSign: F64 = 0.0
+		if !SlabAxisUpdate(lo.x, ld.x, he.x, 0, var tMin, var tMax, var hitAxis, var hitSign) ||
+				!SlabAxisUpdate(lo.y, ld.y, he.y, 1, var tMin, var tMax, var hitAxis, var hitSign) ||
+				!SlabAxisUpdate(lo.z, ld.z, he.z, 2, var tMin, var tMax, var hitAxis, var hitSign) {
+			return MissRaycastHit()
+		}
+		let localN = if hitAxis == 0 {
+			vecmath.Vec3.New(hitSign, 0.0, 0.0)
+		} else if hitAxis == 1 {
+			vecmath.Vec3.New(0.0, hitSign, 0.0)
+		} else if hitAxis == 2 {
+			vecmath.Vec3.New(0.0, 0.0, hitSign)
+		} else {
+			-ld
+		}
+		let worldPt = origin.Add(unitDir.Scale(tMin))
+		let worldNormal = if isIdRot {
+			SafeNormalizeOr(localN, -unitDir)
+		} else {
+			SafeNormalizeOr(QuatRotateUnit(q, localN), -unitDir)
+		}
+		return RaycastHit3d{
+			hit: true
+			bodyId: bodyId
+			distance: tMin
+			point: worldPt
+			normal: worldNormal
+		}
+	}
+
+	let expHeX = he.x + sweepRadius
+	let expHeY = he.y + sweepRadius
+	let expHeZ = he.z + sweepRadius
+	if math.Abs(lo.x) <= expHeX && math.Abs(lo.y) <= expHeY && math.Abs(lo.z) <= expHeZ {
+		let dx = lo.x - ClampF64(lo.x, -he.x, he.x)
+		let dy = lo.y - ClampF64(lo.y, -he.y, he.y)
+		let dz = lo.z - ClampF64(lo.z, -he.z, he.z)
+		if dx * dx + dy * dy + dz * dz <= sweepRadius * sweepRadius {
+			return OriginRaycastHit(bodyId, origin, unitDir)
+		}
+	}
+	GjkSweepExpanded(bodyId, body, origin, unitDir, maxDist, sweepRadius)
+}
+
+@NoGC
+fun RaycastCapsuleExpanded(
+	bodyId: BodyId3d,
+	body: Body3d,
+	halfHeight: F64,
+	radius: F64,
+	origin: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	maxDist: F64,
+	sweepRadius: F64,
+) -> RaycastHit3d {
+	let q = SafeQuatNormalize(body.rotation)
+	let qInv = q.Conjugate()
+	let localOrigin = QuatRotateUnit(qInv, origin.Sub(body.position))
+	let localDir = QuatRotateUnit(qInv, unitDir)
+	let localRay = vecmath.Ray3{ origin: localOrigin; dir: localDir }
+	let cap = vecmath.Capsule3.New(
+		vecmath.Vec3.New(0.0, -halfHeight, 0.0),
+		vecmath.Vec3.New(0.0, halfHeight, 0.0),
+		radius + sweepRadius,
+	)
+	if cap.ContainsPoint(localOrigin) {
+		return OriginRaycastHit(bodyId, origin, unitDir)
+	}
+	let localHit = localRay.IntersectCapsule(cap)
+	if !localHit.hit || localHit.distance > maxDist || localHit.distance < 0.0 {
+		return MissRaycastHit()
+	}
+	let worldPt = QuatRotateUnit(q, localHit.point).Add(body.position)
+	let worldNormal = SafeNormalizeOr(QuatRotateUnit(q, localHit.normal), -unitDir)
+	RaycastHit3d{
+		hit: true
+		bodyId: bodyId
+		distance: localHit.distance
+		point: worldPt
+		normal: worldNormal
+	}
+}
+
+/// Intersects a ray `[origin, origin + unitDir * maxDist]` against a single collider
+/// with optional Minkowski sphere expansion `sweepRadius`.
+@NoGC
+fun RaycastExpandedBody(
+	bodyId: BodyId3d,
+	body: Body3d,
+	origin: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	maxDist: F64,
+	sweepRadius: F64,
+) -> RaycastHit3d {
+	match body.collider {
+		.Sphere{ radius } => RaycastSphereExpanded(bodyId, body.position, radius, origin, unitDir, maxDist, sweepRadius)
+		.Box{ halfExtents: he } => RaycastBoxExpanded(bodyId, body, he, origin, unitDir, maxDist, sweepRadius)
+		.Capsule{ halfHeight; radius } => RaycastCapsuleExpanded(
+			bodyId,
+			body,
+			halfHeight,
+			radius,
+			origin,
+			unitDir,
+			maxDist,
+			sweepRadius,
+		)
+		_ => GjkSweepExpanded(bodyId, body, origin, unitDir, maxDist, sweepRadius)
+	}
+}
+
+/// Conservative advancement / GJK raycast against an expanded convex collider.
+@NoGC
+fun GjkSweepExpanded(
+	bodyId: BodyId3d,
+	body: Body3d,
+	origin: vecmath.Vec3,
+	unitDir: vecmath.Vec3,
+	maxDist: F64,
+	sweepRadius: F64,
+) -> RaycastHit3d {
+	let rot = QuatToMat3Unit(SafeQuatNormalize(body.rotation))
+	var t: F64 = 0.0
+	var iter: I64 = 0
+	for iter < 48 {
+		let curPos = origin.Add(unitDir.Scale(t))
+		let distAndNormal = ClosestDistToExpandedCollider(body.collider, body.position, rot, sweepRadius, curPos)
+		let d = distAndNormal.0
+		let n = distAndNormal.1
+		if d <= 1e-4 {
+			let hitPt = curPos.Sub(n.Scale(sweepRadius))
+			return RaycastHit3d{
+				hit: true
+				bodyId: bodyId
+				distance: t
+				point: if sweepRadius > 0.0 { hitPt } else { curPos }
+				normal: if t <= 1e-6 {
+					-unitDir
+				} else {
+					SafeNormalizeOr(n, -unitDir)
+				}
+			}
+		}
+		let denom = -n.Dot(unitDir)
+		// If moving away from the separating plane, we cannot hit along this direction
+		if denom <= 1e-9 && d > sweepRadius + 1e-4 {
+			return MissRaycastHit()
+		}
+		let step = if denom > 0.1 { d / denom } else { d }
+		t = t + math.Max(step, 1e-4)
+		if t > maxDist {
+			return MissRaycastHit()
+		}
+		iter += 1
+	}
+	MissRaycastHit()
+}
+
+/// Returns `(signedDistOrLowerBound, outwardNormal)` from `point` to expanded convex collider
+/// using GJK closest-point search (for ConvexHull) or analytic distance (for Box).
+@NoGC
+fun ClosestDistToExpandedCollider(
+	collider: Collider3d,
+	pos: vecmath.Vec3,
+	rot: vecmath.Mat3,
+	extraRadius: F64,
+	point: vecmath.Vec3,
+) -> struct(F64, vecmath.Vec3) {
+	match collider {
+		.Box{ halfExtents: he } => {
+			let rel = point.Sub(pos)
+			let lpx = rot.m[0] * rel.x + rot.m[1] * rel.y + rot.m[2] * rel.z
+			let lpy = rot.m[3] * rel.x + rot.m[4] * rel.y + rot.m[5] * rel.z
+			let lpz = rot.m[6] * rel.x + rot.m[7] * rel.y + rot.m[8] * rel.z
+			let dx = lpx - ClampF64(lpx, -he.x, he.x)
+			let dy = lpy - ClampF64(lpy, -he.y, he.y)
+			let dz = lpz - ClampF64(lpz, -he.z, he.z)
+			let distSq = dx * dx + dy * dy + dz * dz
+			if distSq > 1e-24 {
+				let dist = math.Sqrt(distSq)
+				let invD = 1.0 / dist
+				let wn = SafeNormalizeOr(
+					rot.MulVec3(vecmath.Vec3.New(dx * invD, dy * invD, dz * invD)),
+					vecmath.Vec3.UnitY(),
+				)
+				return .(dist - extraRadius, wn)
+			}
+			.(-extraRadius, vecmath.Vec3.UnitY())
+		}
+		_ => {
+			var dir = point.Sub(pos)
+			if dir.LenSq() <= 1e-16 {
+				dir = vecmath.Vec3.UnitY()
+			}
+			var n = SafeNormalizeOr(dir, vecmath.Vec3.UnitY())
+			var bestSep: F64 = -P3D_F64_MAX
+			var bestN = n
+			var iter: I64 = 0
+			for iter < 16 {
+				let sup = SupportWorldExpanded(collider, pos, rot, extraRadius, n)
+				let sep = point.Sub(sup).Dot(n)
+				if sep > bestSep {
+					bestSep = sep
+					bestN = n
+				}
+				if sep <= 1e-5 {
+					break
+				}
+				let nextDir = point.Sub(sup)
+				if nextDir.LenSq() <= 1e-16 {
+					break
+				}
+				n = SafeNormalizeOr(nextDir, n)
+				iter += 1
+			}
+			.(bestSep, bestN)
+		}
+	}
+}

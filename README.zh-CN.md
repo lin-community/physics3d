@@ -20,7 +20,7 @@
 
 ```toml
 [dependencies]
-"lin-community/physics3d" = "0.1.3"
+"lin-community/physics3d" = "0.1.5"
 ```
 
 要求 Lin `>=0.22.0`。
@@ -70,14 +70,14 @@ fun Example() -> Unit ! physics3d.Physics3dError {
 
 ## 性能基准
 
-在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`--opt speed --samples 5 --time 300ms`）下实测 — **全部 4 项基准均达成 `0 B / 0 allocs`**：
+在 `Lin 0.22.0`（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`）下实测 — **全部 4 项基准均达成 `0 B / 0 allocs`**：
 
-| 基准函数 | `0.1.2` 中位数 | `0.1.3` 中位数 | 加速比 | B/op (`0.1.2 -> 0.1.3`) | allocs/op (`0.1.2 -> 0.1.3`) |
+| 基准函数 | `0.1.4` (`pre_opt`) 中位数 | `0.1.5` 中位数 | 对比 `0.1.4` | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchBroadphaseBvh200Bodies` | 150.0 us | **45.8 us** | **3.28x** | 0 B -> **0 B** | 0 -> **0** |
-| `BenchGjkEpaConvexPairs500` | 6.0 ms | **3.9 ms** | **1.54x** | 2.4 MB -> **0 B** | 3,000 -> **0** |
-| `BenchWorldStepStack50Boxes` | 919.0 us | **606.7 us** | **1.51x** | 42.8 KB -> **0 B** | 744 -> **0** |
-| `BenchRaycastWorld500Rays` | 583.0 us | **420.9 us** | **1.39x** | 0 B -> **0 B** | 0 -> **0** |
+| `BenchBroadphaseBvh200Bodies` | 104.9 us | **52.1 us** | **-50.3%** | **0 B** | **0** |
+| `BenchGjkEpaConvexPairs500` | 6.8 ms | **3.9 ms** | **-42.1%** | **0 B** | **0** |
+| `BenchWorldStepStack50Boxes` | 941.4 us | **824.2 us** | **-12.5%** | **0 B** | **0** |
+| `BenchRaycastWorld500Rays` | 1.3 ms | **782.2 us** | **-38.7%** | **0 B** | **0** |
 
 全部稳态仿真热路径——动态 BVH 宽相配对、栈上 GJK+EPA 窄相（超大自定义预算自动回退堆）、4 点 Sutherland-Hodgman 流形裁剪、SoA 顺序冲量求解器与由近及远 BVH 射线查询——均已实现**零堆分配**。
 

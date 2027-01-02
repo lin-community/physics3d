@@ -24,9 +24,16 @@ fun BvhEmptyAabb() -> vecmath.Aabb3 {
 	vecmath.Aabb3{ min: vecmath.Vec3.Zero(); max: vecmath.Vec3.Zero() }
 }
 
+@Inline
 @NoGC
 fun BvhIsLeaf(node: BvhNode3d) -> Bool {
 	node.left < 0
+}
+
+@Inline
+@NoGC
+fun BvhMaxI32(a: I32, b: I32) -> I32 {
+	if a > b { a } else { b }
 }
 
 @NoGC
@@ -114,6 +121,20 @@ def DynamicBvh3d {
 		self.nodeCount -= 1
 	}
 
+	fun RelinkChild(var self, parentIdx: I32, oldChild: I32, newChild: I32) {
+		if parentIdx < 0 {
+			self.root = newChild
+			return
+		}
+		var pMut = self.nodes[parentIdx as I64]
+		if pMut.left == oldChild {
+			pMut.left = newChild
+		} else {
+			pMut.right = newChild
+		}
+		self.nodes[parentIdx as I64] = pMut
+	}
+
 	fun InsertLeaf(var self, leafIdx: I32) {
 		let leafAabb = self.nodes[leafIdx as I64].aabb
 		if self.root < 0 {
@@ -131,8 +152,7 @@ def DynamicBvh3d {
 			let leftIdx = curNode.left
 			let rightIdx = curNode.right
 			let area = curNode.aabb.SurfaceArea()
-			let combinedAabb = curNode.aabb.Union(leafAabb)
-			let combinedArea = combinedAabb.SurfaceArea()
+			let combinedArea = curNode.aabb.Union(leafAabb).SurfaceArea()
 			let cost = 2.0 * combinedArea
 			let inheritanceCost = 2.0 * (combinedArea - area)
 
@@ -140,18 +160,14 @@ def DynamicBvh3d {
 			let leftCost = if BvhIsLeaf(leftNode) {
 				leafAabb.Union(leftNode.aabb).SurfaceArea() + inheritanceCost
 			} else {
-				let oldArea = leftNode.aabb.SurfaceArea()
-				let newArea = leafAabb.Union(leftNode.aabb).SurfaceArea()
-				newArea - oldArea + inheritanceCost
+				leafAabb.Union(leftNode.aabb).SurfaceArea() - leftNode.aabb.SurfaceArea() + inheritanceCost
 			}
 
 			let rightNode = self.nodes[rightIdx as I64]
 			let rightCost = if BvhIsLeaf(rightNode) {
 				leafAabb.Union(rightNode.aabb).SurfaceArea() + inheritanceCost
 			} else {
-				let oldArea = rightNode.aabb.SurfaceArea()
-				let newArea = leafAabb.Union(rightNode.aabb).SurfaceArea()
-				newArea - oldArea + inheritanceCost
+				leafAabb.Union(rightNode.aabb).SurfaceArea() - rightNode.aabb.SurfaceArea() + inheritanceCost
 			}
 
 			if cost < leftCost && cost < rightCost {
@@ -182,18 +198,7 @@ def DynamicBvh3d {
 		lf.parent = newParent
 		self.nodes[leafIdx as I64] = lf
 
-		if oldParent >= 0 {
-			var op = self.nodes[oldParent as I64]
-			if op.left == siblingIdx {
-				op.left = newParent
-			} else {
-				op.right = newParent
-			}
-			self.nodes[oldParent as I64] = op
-		} else {
-			self.root = newParent
-		}
-
+		self.RelinkChild(oldParent, siblingIdx, newParent)
 		self.RefitUpwards(newParent)
 	}
 
@@ -211,26 +216,88 @@ def DynamicBvh3d {
 			pNode.left
 		}
 
+		self.RelinkChild(grandParentIdx, parentIdx, siblingIdx)
+		var sib = self.nodes[siblingIdx as I64]
+		sib.parent = grandParentIdx
+		self.nodes[siblingIdx as I64] = sib
+		self.FreeNode(parentIdx)
 		if grandParentIdx >= 0 {
-			var gp = self.nodes[grandParentIdx as I64]
-			if gp.left == parentIdx {
-				gp.left = siblingIdx
-			} else {
-				gp.right = siblingIdx
-			}
-			self.nodes[grandParentIdx as I64] = gp
-			var sib = self.nodes[siblingIdx as I64]
-			sib.parent = grandParentIdx
-			self.nodes[siblingIdx as I64] = sib
-			self.FreeNode(parentIdx)
 			self.RefitUpwards(grandParentIdx)
-		} else {
-			self.root = siblingIdx
-			var sib = self.nodes[siblingIdx as I64]
-			sib.parent = -1
-			self.nodes[siblingIdx as I64] = sib
-			self.FreeNode(parentIdx)
 		}
+	}
+
+	fun RotateRightUp(var self, iA: I32, nodeA: BvhNode3d, nodeB: BvhNode3d, iC: I32, nodeC: BvhNode3d) -> I32 {
+		let iF = nodeC.left
+		let iG = nodeC.right
+		let nodeF = self.nodes[iF as I64]
+		let nodeG = self.nodes[iG as I64]
+		var cMut = nodeC
+		var aMut = nodeA
+		cMut.left = iA
+		cMut.parent = nodeA.parent
+		aMut.parent = iC
+		self.RelinkChild(cMut.parent, iA, iC)
+		if nodeF.height > nodeG.height {
+			cMut.right = iF
+			aMut.right = iG
+			var gMut = nodeG
+			gMut.parent = iA
+			self.nodes[iG as I64] = gMut
+			aMut.aabb = nodeB.aabb.Union(nodeG.aabb)
+			cMut.aabb = aMut.aabb.Union(nodeF.aabb)
+			aMut.height = 1 + BvhMaxI32(nodeB.height, nodeG.height)
+			cMut.height = 1 + BvhMaxI32(aMut.height, nodeF.height)
+		} else {
+			cMut.right = iG
+			aMut.right = iF
+			var fMut = nodeF
+			fMut.parent = iA
+			self.nodes[iF as I64] = fMut
+			aMut.aabb = nodeB.aabb.Union(nodeF.aabb)
+			cMut.aabb = aMut.aabb.Union(nodeG.aabb)
+			aMut.height = 1 + BvhMaxI32(nodeB.height, nodeF.height)
+			cMut.height = 1 + BvhMaxI32(aMut.height, nodeG.height)
+		}
+		self.nodes[iA as I64] = aMut
+		self.nodes[iC as I64] = cMut
+		iC
+	}
+
+	fun RotateLeftUp(var self, iA: I32, nodeA: BvhNode3d, iB: I32, nodeB: BvhNode3d, nodeC: BvhNode3d) -> I32 {
+		let iD = nodeB.left
+		let iE = nodeB.right
+		let nodeD = self.nodes[iD as I64]
+		let nodeE = self.nodes[iE as I64]
+		var bMut = nodeB
+		var aMut = nodeA
+		bMut.left = iA
+		bMut.parent = nodeA.parent
+		aMut.parent = iB
+		self.RelinkChild(bMut.parent, iA, iB)
+		if nodeD.height > nodeE.height {
+			bMut.right = iD
+			aMut.left = iE
+			var eMut = nodeE
+			eMut.parent = iA
+			self.nodes[iE as I64] = eMut
+			aMut.aabb = nodeC.aabb.Union(nodeE.aabb)
+			bMut.aabb = aMut.aabb.Union(nodeD.aabb)
+			aMut.height = 1 + BvhMaxI32(nodeC.height, nodeE.height)
+			bMut.height = 1 + BvhMaxI32(aMut.height, nodeD.height)
+		} else {
+			bMut.right = iE
+			aMut.left = iD
+			var dMut = nodeD
+			dMut.parent = iA
+			self.nodes[iD as I64] = dMut
+			aMut.aabb = nodeC.aabb.Union(nodeD.aabb)
+			bMut.aabb = aMut.aabb.Union(nodeE.aabb)
+			aMut.height = 1 + BvhMaxI32(nodeC.height, nodeD.height)
+			bMut.height = 1 + BvhMaxI32(aMut.height, nodeE.height)
+		}
+		self.nodes[iA as I64] = aMut
+		self.nodes[iB as I64] = bMut
+		iB
 	}
 
 	fun Balance(var self, iA: I32) -> I32 {
@@ -243,135 +310,12 @@ def DynamicBvh3d {
 		let nodeB = self.nodes[iB as I64]
 		let nodeC = self.nodes[iC as I64]
 		let balance = nodeC.height - nodeB.height
-
-		// Rotate C up
 		if balance > 1 {
-			let iF = nodeC.left
-			let iG = nodeC.right
-			let nodeF = self.nodes[iF as I64]
-			let nodeG = self.nodes[iG as I64]
-			var cMut = nodeC
-			var aMut = nodeA
-			cMut.left = iA
-			cMut.parent = nodeA.parent
-			aMut.parent = iC
-			if cMut.parent >= 0 {
-				var pMut = self.nodes[cMut.parent as I64]
-				if pMut.left == iA {
-					pMut.left = iC
-				} else {
-					pMut.right = iC
-				}
-				self.nodes[cMut.parent as I64] = pMut
-			} else {
-				self.root = iC
-			}
-			if nodeF.height > nodeG.height {
-				cMut.right = iF
-				aMut.right = iG
-				var gMut = nodeG
-				gMut.parent = iA
-				self.nodes[iG as I64] = gMut
-				aMut.aabb = nodeB.aabb.Union(nodeG.aabb)
-				cMut.aabb = aMut.aabb.Union(nodeF.aabb)
-				aMut.height = 1 + (if nodeB.height > nodeG.height {
-					nodeB.height
-				} else {
-					nodeG.height
-				})
-				cMut.height = 1 + (if aMut.height > nodeF.height {
-					aMut.height
-				} else {
-					nodeF.height
-				})
-			} else {
-				cMut.right = iG
-				aMut.right = iF
-				var fMut = nodeF
-				fMut.parent = iA
-				self.nodes[iF as I64] = fMut
-				aMut.aabb = nodeB.aabb.Union(nodeF.aabb)
-				cMut.aabb = aMut.aabb.Union(nodeG.aabb)
-				aMut.height = 1 + (if nodeB.height > nodeF.height {
-					nodeB.height
-				} else {
-					nodeF.height
-				})
-				cMut.height = 1 + (if aMut.height > nodeG.height {
-					aMut.height
-				} else {
-					nodeG.height
-				})
-			}
-			self.nodes[iA as I64] = aMut
-			self.nodes[iC as I64] = cMut
-			return iC
+			return self.RotateRightUp(iA, nodeA, nodeB, iC, nodeC)
 		}
-
-		// Rotate B up
 		if balance < -1 {
-			let iD = nodeB.left
-			let iE = nodeB.right
-			let nodeD = self.nodes[iD as I64]
-			let nodeE = self.nodes[iE as I64]
-			var bMut = nodeB
-			var aMut = nodeA
-			bMut.left = iA
-			bMut.parent = nodeA.parent
-			aMut.parent = iB
-			if bMut.parent >= 0 {
-				var pMut = self.nodes[bMut.parent as I64]
-				if pMut.left == iA {
-					pMut.left = iB
-				} else {
-					pMut.right = iB
-				}
-				self.nodes[bMut.parent as I64] = pMut
-			} else {
-				self.root = iB
-			}
-			if nodeD.height > nodeE.height {
-				bMut.right = iD
-				aMut.left = iE
-				var eMut = nodeE
-				eMut.parent = iA
-				self.nodes[iE as I64] = eMut
-				aMut.aabb = nodeC.aabb.Union(nodeE.aabb)
-				bMut.aabb = aMut.aabb.Union(nodeD.aabb)
-				aMut.height = 1 + (if nodeC.height > nodeE.height {
-					nodeC.height
-				} else {
-					nodeE.height
-				})
-				bMut.height = 1 + (if aMut.height > nodeD.height {
-					aMut.height
-				} else {
-					nodeD.height
-				})
-			} else {
-				bMut.right = iE
-				aMut.left = iD
-				var dMut = nodeD
-				dMut.parent = iA
-				self.nodes[iD as I64] = dMut
-				aMut.aabb = nodeC.aabb.Union(nodeD.aabb)
-				bMut.aabb = aMut.aabb.Union(nodeE.aabb)
-				aMut.height = 1 + (if nodeC.height > nodeD.height {
-					nodeC.height
-				} else {
-					nodeD.height
-				})
-				bMut.height = 1 + (if aMut.height > nodeE.height {
-					aMut.height
-				} else {
-					nodeE.height
-				})
-			}
-			self.nodes[iA as I64] = aMut
-			self.nodes[iB as I64] = bMut
-			return iB
+			return self.RotateLeftUp(iA, nodeA, iB, nodeB, nodeC)
 		}
-
 		iA
 	}
 
@@ -382,11 +326,7 @@ def DynamicBvh3d {
 			var n = self.nodes[idx as I64]
 			let left = self.nodes[n.left as I64]
 			let right = self.nodes[n.right as I64]
-			n.height = 1 + (if left.height > right.height {
-				left.height
-			} else {
-				right.height
-			})
+			n.height = 1 + BvhMaxI32(left.height, right.height)
 			n.aabb = left.aabb.Union(right.aabb)
 			self.nodes[idx as I64] = n
 			idx = n.parent
@@ -434,182 +374,5 @@ def DynamicBvh3d {
 		self.nodes[leafIdx as I64] = lf
 		self.InsertLeaf(leafIdx)
 		true
-	}
-
-	/// Read-only AABB overlap traversal (safe for concurrent `--race` callers).
-	fun QueryAabb(self, query: vecmath.Aabb3, var out: List[I32], maxResults: I64) -> I64 {
-		if self.root < 0 || maxResults <= 0 {
-			return 0
-		}
-		let qMinX = query.min.x
-		let qMinY = query.min.y
-		let qMinZ = query.min.z
-		let qMaxX = query.max.x
-		let qMaxY = query.max.y
-		let qMaxZ = query.max.z
-		var stackArr: Array[I32, 64] = Array.Zero()
-		var sp: I64 = 1
-		stackArr[0] = self.root
-		var overflow: ?List[I32] = .None
-		var hasOverflow = false
-		var count: I64 = 0
-		for sp > 0 || hasOverflow {
-			var idx: I32 = 0
-			if sp > 0 {
-				sp -= 1
-				idx = stackArr[sp]
-			} else {
-				match overflow {
-					.Some(ov) => {
-						idx = match ov.Pop() {
-							.Some(v) => v
-							.None => break
-						}
-						hasOverflow = ov.Len() > 0
-					}
-					.None => break
-				}
-			}
-			let node = self.nodes[idx as I64]
-			let a = node.aabb
-			if a.max.x < qMinX || a.min.x > qMaxX || a.max.y < qMinY || a.min.y > qMaxY ||
-					a.max.z < qMinZ || a.min.z > qMaxZ {
-				continue
-			}
-			if BvhIsLeaf(node) {
-				out.Push(node.bodyIdx)
-				count += 1
-				if count >= maxResults {
-					return count
-				}
-			} else {
-				if sp < 64 {
-					stackArr[sp] = node.left
-					sp += 1
-				} else {
-					match overflow {
-						.Some(ov) => {
-							ov.Push(node.left)
-							hasOverflow = true
-						}
-						.None => {
-							let ov: List[I32] = [node.left]
-							overflow = .Some(ov)
-							hasOverflow = true
-						}
-					}
-				}
-				if sp < 64 {
-					stackArr[sp] = node.right
-					sp += 1
-				} else {
-					match overflow {
-						.Some(ov) => {
-							ov.Push(node.right)
-							hasOverflow = true
-						}
-						.None => {
-							let ov: List[I32] = [node.right]
-							overflow = .Some(ov)
-							hasOverflow = true
-						}
-					}
-				}
-			}
-		}
-		count
-	}
-
-	/// Collects deduplicated candidate body pairs overlapping in fat AABBs, sorted deterministically.
-	fun CollectPairs(
-		self,
-		bodies: List[Body3d],
-		var pairs: List[U64],
-		var stack: List[I32],
-		maxPairs: I64,
-	) -> Unit ! Physics3dError {
-		pairs.Clear()
-		if self.root < 0 {
-			return .Ok(.())
-		}
-		let bodyLen = bodies.Len()
-		var stackArr: Array[I32, 64] = Array.Zero()
-		var i: I64 = 0
-		for i < bodyLen {
-			let b = bodies[i]
-			if !b.alive || b.bvhNode < 0 {
-				i += 1
-				continue
-			}
-			let bIsStatic = match b.bodyType {
-				.Static => true
-				_ => false
-			}
-			let bInactive = bIsStatic || b.sleeping
-			let qAabb = self.nodes[b.bvhNode as I64].aabb
-			let qMinX = qAabb.min.x
-			let qMinY = qAabb.min.y
-			let qMinZ = qAabb.min.z
-			let qMaxX = qAabb.max.x
-			let qMaxY = qAabb.max.y
-			let qMaxZ = qAabb.max.z
-			stack.Clear()
-			var sp: I64 = 1
-			stackArr[0] = self.root
-			for sp > 0 || stack.Len() > 0 {
-				let idx = if sp > 0 {
-					sp -= 1
-					stackArr[sp]
-				} else {
-					match stack.Pop() {
-						.Some(v) => v
-						.None => break
-					}
-				}
-				let node = self.nodes[idx as I64]
-				let a = node.aabb
-				if a.max.x < qMinX || a.min.x > qMaxX || a.max.y < qMinY || a.min.y > qMaxY ||
-						a.max.z < qMinZ || a.min.z > qMaxZ {
-					continue
-				}
-				if BvhIsLeaf(node) {
-					let otherIdx = node.bodyIdx as I64
-					if otherIdx <= i {
-						continue
-					}
-					let ob = bodies[otherIdx]
-					if !ob.alive {
-						continue
-					}
-					let oIsStatic = match ob.bodyType {
-						.Static => true
-						_ => false
-					}
-					if (bIsStatic && oIsStatic) || (bInactive && (oIsStatic || ob.sleeping)) {
-						continue
-					}
-					if pairs.Len() >= maxPairs {
-						return .Err(Physics3dError.New(.LimitExceeded, "broadphase pair count exceeds maxPairs"))
-					}
-					pairs.Push(PackPairKey(i as I32, otherIdx as I32))
-				} else {
-					if sp < 64 {
-						stackArr[sp] = node.left
-						sp += 1
-					} else {
-						stack.Push(node.left)
-					}
-					if sp < 64 {
-						stackArr[sp] = node.right
-						sp += 1
-					} else {
-						stack.Push(node.right)
-					}
-				}
-			}
-			i += 1
-		}
-		SortPairsDeterministic(var pairs)
-		.Ok(.())
 	}
 }

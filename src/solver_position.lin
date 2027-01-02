@@ -155,6 +155,7 @@ def SolverWorkspace {
 	}
 }
 
+@Inline
 @NoGC
 fun ComputeEffMass(
 	invMA: F64,
@@ -174,6 +175,8 @@ fun ComputeEffMass(
 }
 
 /// Applies impulse `(ix, iy, iz)` at lever arm `(rx, ry, rz)` to body `i` via raw SoA pointers.
+// SAFETY: Caller pins SoA lists via `fixed`, guarantees `0 <= i < bCount` and `i * 9 + 8 < bInvI.Len()`, and passes disjoint live pointers.
+@Inline
 @NoGC
 unsafe fun ApplyImpulsePtr(
 	pVx: *F64,

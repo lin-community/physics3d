@@ -9,49 +9,102 @@ struct SupportVertex {
 	ptB: vecmath.Vec3
 }
 
-/// Returns the world-space support point of `collider` placed at `(pos, rot)` in direction `dir`.
+/// Returns the world-space support point of `collider` placed at `(pos, rotMat)` in direction `dir`.
+@Inline
 @NoGC
-fun SupportWorld(
-	collider: Collider3d,
-	pos: vecmath.Vec3,
-	rotMat: vecmath.Mat3,
-	rotMatT: vecmath.Mat3,
-	dir: vecmath.Vec3,
-) -> vecmath.Vec3 {
-	let localDir = rotMatT.MulVec3(dir)
-	let localSup = collider.Support(localDir)
-	rotMat.MulVec3(localSup).Add(pos)
+fun SupportWorld(collider: Collider3d, pos: vecmath.Vec3, rotMat: vecmath.Mat3, dir: vecmath.Vec3) -> vecmath.Vec3 {
+	match collider {
+		.Sphere{ radius } => {
+			let d = SafeNormalizeOr(dir, vecmath.Vec3.UnitX())
+			vecmath.Vec3.New(pos.x + d.x * radius, pos.y + d.y * radius, pos.z + d.z * radius)
+		}
+		.Box{ halfExtents: he } => {
+			let dx = rotMat.m[0] * dir.x + rotMat.m[1] * dir.y + rotMat.m[2] * dir.z
+			let dy = rotMat.m[3] * dir.x + rotMat.m[4] * dir.y + rotMat.m[5] * dir.z
+			let dz = rotMat.m[6] * dir.x + rotMat.m[7] * dir.y + rotMat.m[8] * dir.z
+			let sx = if dx >= 0.0 { he.x } else { -he.x }
+			let sy = if dy >= 0.0 { he.y } else { -he.y }
+			let sz = if dz >= 0.0 { he.z } else { -he.z }
+			vecmath.Vec3.New(
+				pos.x + rotMat.m[0] * sx + rotMat.m[3] * sy + rotMat.m[6] * sz,
+				pos.y + rotMat.m[1] * sx + rotMat.m[4] * sy + rotMat.m[7] * sz,
+				pos.z + rotMat.m[2] * sx + rotMat.m[5] * sy + rotMat.m[8] * sz,
+			)
+		}
+		.Capsule{ halfHeight; radius } => {
+			let ax = rotMat.m[3]
+			let ay = rotMat.m[4]
+			let az = rotMat.m[5]
+			let axisY = vecmath.Vec3.New(ax, ay, az)
+			let d = SafeNormalizeOr(dir, axisY)
+			let sign = if ax * d.x + ay * d.y + az * d.z >= 0.0 {
+				halfHeight
+			} else {
+				-halfHeight
+			}
+			vecmath.Vec3.New(
+				pos.x + ax * sign + d.x * radius,
+				pos.y + ay * sign + d.y * radius,
+				pos.z + az * sign + d.z * radius,
+			)
+		}
+		.ConvexHull{ vertices } => {
+			let n = vertices.Len()
+			if n == 0 {
+				return pos
+			}
+			let ldx = rotMat.m[0] * dir.x + rotMat.m[1] * dir.y + rotMat.m[2] * dir.z
+			let ldy = rotMat.m[3] * dir.x + rotMat.m[4] * dir.y + rotMat.m[5] * dir.z
+			let ldz = rotMat.m[6] * dir.x + rotMat.m[7] * dir.y + rotMat.m[8] * dir.z
+			var best = vertices[0]
+			var bestDot = best.x * ldx + best.y * ldy + best.z * ldz
+			var i: I64 = 1
+			for i < n {
+				let v = vertices[i]
+				let dot = v.x * ldx + v.y * ldy + v.z * ldz
+				if dot > bestDot {
+					bestDot = dot
+					best = v
+				}
+				i += 1
+			}
+			vecmath.Vec3.New(
+				pos.x + rotMat.m[0] * best.x + rotMat.m[3] * best.y + rotMat.m[6] * best.z,
+				pos.y + rotMat.m[1] * best.x + rotMat.m[4] * best.y + rotMat.m[7] * best.z,
+				pos.z + rotMat.m[2] * best.x + rotMat.m[5] * best.y + rotMat.m[8] * best.z,
+			)
+		}
+	}
 }
 
 /// Returns the Minkowski difference support vertex `A(dir) - B(-dir)`.
+@Inline
 @NoGC
 fun SupportMinkowski(
 	colA: Collider3d,
 	posA: vecmath.Vec3,
 	rotA: vecmath.Mat3,
-	rotAT: vecmath.Mat3,
 	colB: Collider3d,
 	posB: vecmath.Vec3,
 	rotB: vecmath.Mat3,
-	rotBT: vecmath.Mat3,
 	dir: vecmath.Vec3,
 ) -> SupportVertex {
-	let ptA = SupportWorld(colA, posA, rotA, rotAT, dir)
-	let ptB = SupportWorld(colB, posB, rotB, rotBT, -dir)
+	let ptA = SupportWorld(colA, posA, rotA, dir)
+	let ptB = SupportWorld(colB, posB, rotB, -dir)
 	SupportVertex{ point: ptA.Sub(ptB); ptA: ptA; ptB: ptB }
 }
 
 /// Expanded support mapping for sphere sweeping (`collider + Sphere(extraRadius)`).
+@Inline
 @NoGC
 fun SupportWorldExpanded(
 	collider: Collider3d,
 	pos: vecmath.Vec3,
 	rotMat: vecmath.Mat3,
-	rotMatT: vecmath.Mat3,
 	extraRadius: F64,
 	dir: vecmath.Vec3,
 ) -> vecmath.Vec3 {
-	let base = SupportWorld(collider, pos, rotMat, rotMatT, dir)
+	let base = SupportWorld(collider, pos, rotMat, dir)
 	if extraRadius > 0.0 {
 		let d = SafeNormalizeOr(dir, vecmath.Vec3.UnitX())
 		return base.Add(d.Scale(extraRadius))

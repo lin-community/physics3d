@@ -1,0 +1,254 @@
+//! Read-only BVH AABB overlap queries and deterministic broadphase pair collection.
+
+import vecmath
+
+fun PushBvhOverflow(var overflow: ?List[I32], var hasOverflow: Bool, idx: I32) {
+	match overflow {
+		.Some(ov) => {
+			ov.Push(idx)
+			hasOverflow = true
+		}
+		.None => {
+			let ov: List[I32] = [idx]
+			overflow = .Some(ov)
+			hasOverflow = true
+		}
+	}
+}
+
+fun PopBvhOverflow(var overflow: ?List[I32], var hasOverflow: Bool) -> I32 {
+	match overflow {
+		.Some(ov) => {
+			let v = match ov.Pop() {
+				.Some(x) => x
+				.None => -1
+			}
+			hasOverflow = ov.Len() > 0
+			v
+		}
+		.None => {
+			hasOverflow = false
+			-1
+		}
+	}
+}
+
+@NoGC
+fun SiftDownRangeU64(var arr: List[U64], base: I64, rootRel: I64, len: I64) {
+	var root = rootRel
+	for root * 2 + 1 < len {
+		let child = root * 2 + 1
+		var swapIdx = root
+		if arr[base + swapIdx] < arr[base + child] {
+			swapIdx = child
+		}
+		if child + 1 < len && arr[base + swapIdx] < arr[base + child + 1] {
+			swapIdx = child + 1
+		}
+		if swapIdx == root {
+			return
+		}
+		let tmp = arr[base + root]
+		arr[base + root] = arr[base + swapIdx]
+		arr[base + swapIdx] = tmp
+		root = swapIdx
+	}
+}
+
+/// Deterministically sorts `arr[start..end)` (insertion sort for small runs, heapsort fallback for large runs).
+@NoGC
+fun SortPairSubrange(var arr: List[U64], start: I64, end: I64) {
+	let len = end - start
+	if len <= 1 {
+		return
+	}
+	if len <= 32 {
+		var i = start + 1
+		for i < end {
+			let key = arr[i]
+			var j = i - 1
+			for j >= start && arr[j] > key {
+				arr[j + 1] = arr[j]
+				j -= 1
+			}
+			arr[j + 1] = key
+			i += 1
+		}
+		return
+	}
+	var s = (len - 2) / 2
+	for s >= 0 {
+		SiftDownRangeU64(var arr, start, s, len)
+		if s == 0 {
+			break
+		}
+		s -= 1
+	}
+	var e = len - 1
+	for e > 0 {
+		let tmp = arr[start]
+		arr[start] = arr[start + e]
+		arr[start + e] = tmp
+		SiftDownRangeU64(var arr, start, 0, e)
+		e -= 1
+	}
+}
+
+@Inline
+@NoGC
+fun IsStaticBodyType(bt: BodyType3d) -> Bool {
+	match bt {
+		.Static => true
+		_ => false
+	}
+}
+
+def DynamicBvh3d {
+	/// Read-only AABB overlap traversal (safe for concurrent `--race` callers).
+	fun QueryAabb(self, query: vecmath.Aabb3, var out: List[I32], maxResults: I64) -> I64 {
+		if self.root < 0 || maxResults <= 0 {
+			return 0
+		}
+		let qMinX = query.min.x
+		let qMinY = query.min.y
+		let qMinZ = query.min.z
+		let qMaxX = query.max.x
+		let qMaxY = query.max.y
+		let qMaxZ = query.max.z
+		var stackArr: Array[I32, 64] = Array.Zero()
+		var sp: I64 = 1
+		stackArr[0] = self.root
+		var overflow: ?List[I32] = .None
+		var hasOverflow = false
+		var count: I64 = 0
+		for sp > 0 || hasOverflow {
+			let idx = if sp > 0 {
+				sp -= 1
+				stackArr[sp]
+			} else {
+				PopBvhOverflow(var overflow, var hasOverflow)
+			}
+			if idx < 0 {
+				break
+			}
+			let node = self.nodes[idx as I64]
+			let a = node.aabb
+			if a.max.x < qMinX || a.min.x > qMaxX || a.max.y < qMinY || a.min.y > qMaxY ||
+					a.max.z < qMinZ || a.min.z > qMaxZ {
+				continue
+			}
+			if BvhIsLeaf(node) {
+				out.Push(node.bodyIdx)
+				count += 1
+				if count >= maxResults {
+					return count
+				}
+				continue
+			}
+			if sp < 64 {
+				stackArr[sp] = node.left
+				sp += 1
+			} else {
+				PushBvhOverflow(var overflow, var hasOverflow, node.left)
+			}
+			if sp < 64 {
+				stackArr[sp] = node.right
+				sp += 1
+			} else {
+				PushBvhOverflow(var overflow, var hasOverflow, node.right)
+			}
+		}
+		count
+	}
+
+	/// Collects deduplicated candidate body pairs overlapping in fat AABBs, sorted deterministically.
+	fun CollectPairs(
+		self,
+		bodies: List[Body3d],
+		var pairs: List[U64],
+		var stack: List[I32],
+		maxPairs: I64,
+	) -> Unit ! Physics3dError {
+		pairs.Clear()
+		if self.root < 0 {
+			return .Ok(.())
+		}
+		stack.Clear()
+		let bodyLen = bodies.Len()
+		var stackArr: Array[I32, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < bodyLen {
+			let b = bodies[i]
+			if !b.alive || b.bvhNode < 0 {
+				i += 1
+				continue
+			}
+			let bIsStatic = IsStaticBodyType(b.bodyType)
+			let bInactive = bIsStatic || b.sleeping
+			let qAabb = self.nodes[b.bvhNode as I64].aabb
+			let qMinX = qAabb.min.x
+			let qMinY = qAabb.min.y
+			let qMinZ = qAabb.min.z
+			let qMaxX = qAabb.max.x
+			let qMaxY = qAabb.max.y
+			let qMaxZ = qAabb.max.z
+			let pairStart = pairs.Len()
+			var sp: I64 = 1
+			stackArr[0] = self.root
+			for sp > 0 || stack.Len() > 0 {
+				let idx = if sp > 0 {
+					sp -= 1
+					stackArr[sp]
+				} else {
+					match stack.Pop() {
+						.Some(v) => v
+						.None => break
+					}
+				}
+				let node = self.nodes[idx as I64]
+				let a = node.aabb
+				if a.max.x < qMinX || a.min.x > qMaxX || a.max.y < qMinY || a.min.y > qMaxY ||
+						a.max.z < qMinZ || a.min.z > qMaxZ {
+					continue
+				}
+				if BvhIsLeaf(node) {
+					let otherIdx = node.bodyIdx as I64
+					if otherIdx <= i {
+						continue
+					}
+					let ob = bodies[otherIdx]
+					if !ob.alive {
+						continue
+					}
+					let oIsStatic = IsStaticBodyType(ob.bodyType)
+					if (bIsStatic && oIsStatic) || (bInactive && (oIsStatic || ob.sleeping)) {
+						continue
+					}
+					if pairs.Len() >= maxPairs {
+						stack.Clear()
+						return .Err(Physics3dError.New(.LimitExceeded, "broadphase pair count exceeds maxPairs"))
+					}
+					pairs.Push(((i as U32 as U64) << 32u64) | (otherIdx as U32 as U64))
+					continue
+				}
+				if sp < 64 {
+					stackArr[sp] = node.left
+					sp += 1
+				} else {
+					stack.Push(node.left)
+				}
+				if sp < 64 {
+					stackArr[sp] = node.right
+					sp += 1
+				} else {
+					stack.Push(node.right)
+				}
+			}
+			// Because `i` increases strictly and every pushed pair has `otherIdx > i`,
+			// sorting only body `i`'s slice guarantees global lexicographical order.
+			SortPairSubrange(var pairs, pairStart, pairs.Len())
+			i += 1
+		}
+		.Ok(.())
+	}
+}

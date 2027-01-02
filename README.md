@@ -20,7 +20,7 @@ Add `physics3d` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/physics3d" = "0.1.3"
+"lin-community/physics3d" = "0.1.5"
 ```
 
 Requires Lin `>=0.22.0`.
@@ -70,14 +70,14 @@ fun Example() -> Unit ! physics3d.Physics3dError {
 
 ## Performance Baselines
 
-Measured with `lin bench --opt speed --samples 5 --time 300ms .` on `Lin 0.22.0-rc.1` (`aarch64-macos`) — **all 4 benchmarks achieve `0 B / 0 allocs`**:
+Measured with `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .` on `Lin 0.22.0` (`aarch64-macos`) — **all 4 benchmarks achieve `0 B / 0 allocs`**:
 
-| Benchmark | `0.1.2` Median | `0.1.3` Median | Speedup | B/op (`0.1.2 -> 0.1.3`) | allocs/op (`0.1.2 -> 0.1.3`) |
+| Benchmark | `0.1.4` (`pre_opt`) Median | `0.1.5` Median | vs `0.1.4` | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchBroadphaseBvh200Bodies` | 150.0 us | **45.8 us** | **3.28x** | 0 B -> **0 B** | 0 -> **0** |
-| `BenchGjkEpaConvexPairs500` | 6.0 ms | **3.9 ms** | **1.54x** | 2.4 MB -> **0 B** | 3,000 -> **0** |
-| `BenchWorldStepStack50Boxes` | 919.0 us | **606.7 us** | **1.51x** | 42.8 KB -> **0 B** | 744 -> **0** |
-| `BenchRaycastWorld500Rays` | 583.0 us | **420.9 us** | **1.39x** | 0 B -> **0 B** | 0 -> **0** |
+| `BenchBroadphaseBvh200Bodies` | 104.9 us | **52.1 us** | **-50.3%** | **0 B** | **0** |
+| `BenchGjkEpaConvexPairs500` | 6.8 ms | **3.9 ms** | **-42.1%** | **0 B** | **0** |
+| `BenchWorldStepStack50Boxes` | 941.4 us | **824.2 us** | **-12.5%** | **0 B** | **0** |
+| `BenchRaycastWorld500Rays` | 1.3 ms | **782.2 us** | **-38.7%** | **0 B** | **0** |
 
 All steady-state simulation paths — dynamic BVH pair collection, GJK+EPA narrowphase (stack-allocated polytope with automatic heap fallback for oversized custom limits), 4-point Sutherland-Hodgman manifold clipping, SoA sequential impulse solver, and front-to-back BVH raycasting — run with **zero heap allocations**.
 

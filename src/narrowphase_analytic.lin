@@ -313,10 +313,8 @@ fun CollideBoxBoxSat(
 	}
 
 	let n = SafeNormalizeOr(bestNormal, vecmath.Vec3.UnitY())
-	let rotAT = rotA.Transpose()
-	let rotBT = rotB.Transpose()
-	let supA = SupportWorld(.Box{ halfExtents: heA }, posA, rotA, rotAT, n)
-	let supB = SupportWorld(.Box{ halfExtents: heB }, posB, rotB, rotBT, -n)
+	let supA = SupportWorld(.Box{ halfExtents: heA }, posA, rotA, n)
+	let supB = SupportWorld(.Box{ halfExtents: heB }, posB, rotB, -n)
 	NarrowphaseResult{
 		hit: true
 		normal: n
